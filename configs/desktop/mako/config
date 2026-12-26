@@ -1,0 +1,11 @@
+font=monospace 11
+width=350
+padding=10
+margin=10
+border-size=2
+border-radius=8
+background-color=#111418
+text-color=#e6edf3
+border-color=#30363d
+progress-color=over #1f6feb
+default-timeout=5000

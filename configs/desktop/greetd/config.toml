@@ -1,0 +1,7 @@
+[terminal]
+vt = 1
+
+# No initial_session: always show the greeter.
+[default_session]
+command = "tuigreet --time --cmd Hyprland"
+user = "greeter"

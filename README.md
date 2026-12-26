@@ -250,3 +250,35 @@ test/tmp/, test/.keys/    (gitignored) test artifacts
 - AUR `bootc` PKGBUILD — reference for Arch build dependencies.
 
 Licensed under Apache-2.0 (see `LICENSE`).
+
+## Desktop variant (Shape A)
+
+`Containerfile.desktop` derives a desktop image from the base:
+
+```bash
+just build-desktop   # localhost/arch-bootc-desktop:latest (depends on `build`)
+just lint-desktop    # bootc container lint
+just test-desktop-boot  # ephemeral bcvk boot + binary/unit asserts
+just disk-desktop    # bcvk to-disk qcow2 (test/tmp/arch-bootc-desktop.qcow2)
+```
+
+It installs only core/extra packages (no AUR): Hyprland with
+xdg-desktop-portal-hyprland/gtk, greetd + greetd-tuigreet, uwsm, seatd,
+pipewire/wireplumber, foot/kitty, waybar, wofi, mako, thunar, NetworkManager,
+blueman (bluez via its dependency), VAAPI drivers (`intel-media-driver` for
+Gen8+ iGPUs and `libva-intel-driver`, the Arch name for the i965 driver —
+there is no `intel-vaapi-driver` package on Arch), fonts, and supporting
+tools. `power-profiles-daemon` is intentionally not included (`upower` only).
+Skeleton configs under `configs/desktop/` are copied into `/etc/skel` for new
+users; greetd's config lives in `/etc/greetd/config.toml`. The base image's
+initramfs is reused unchanged.
+
+Login is greetd/tuigreet, which launches Hyprland after login; there is also
+a `/usr/share/wayland-sessions/hyprland.desktop` session entry for other DMs.
+The Omarchy payload is intentionally **not** included yet — this is the
+minimal Hyprland session skeleton that a future Omarchy-shaped image would
+build on.
+
+No human user is baked into the image. After installing, create one
+(`useradd -m dan`, plus any groups/session setup), or provision the user via
+first-boot before logging in.

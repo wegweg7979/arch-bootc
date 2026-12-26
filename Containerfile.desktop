@@ -1,0 +1,85 @@
+# syntax=docker/dockerfile:1
+#
+# Arch Linux bootc desktop variant (Shape A) - derived from the base image.
+#
+# Build:
+#   podman build --build-arg BASE=localhost/arch-bootc:latest \
+#       -f Containerfile.desktop -t localhost/arch-bootc-desktop:latest .
+#
+# Core/extra packages only (no AUR). No human user is baked in; create one
+# after install (e.g. `useradd -m dan`). The initramfs from the base image is
+# reused unchanged - the desktop adds no kernel/modules beyond the base.
+
+ARG BASE=localhost/arch-bootc:latest
+
+FROM ${BASE}
+
+# Hyprland session stack. Note: `intel-vaapi-driver` (the Fedora name) does
+# not exist on Arch; the i965 VAAPI driver package there is
+# `libva-intel-driver`. `intel-media-driver` is the iHD (Gen8+) driver;
+# neither pulls the other and both are kept.
+RUN pacman -Syu --noconfirm --needed \
+        hyprland xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
+        xdg-desktop-portal uwsm greetd greetd-tuigreet kitty foot \
+        pipewire wireplumber pipewire-pulse pipewire-alsa mesa \
+        vulkan-icd-loader intel-media-driver libva libva-intel-driver \
+        libinput polkit polkit-gnome seatd hyprlock hypridle hyprpaper \
+        hyprpicker grim slurp wl-clipboard playerctl brightnessctl pavucontrol \
+        networkmanager network-manager-applet blueman waybar wofi \
+        xorg-xwayland qt5-wayland qt6-wayland noto-fonts noto-fonts-emoji \
+        ttf-dejavu ttf-liberation wtype libnotify upower udisks2 gvfs \
+        xdg-user-dirs gnome-keyring libsecret hyprsunset hyprland-guiutils \
+        fcitx5 thunar gvfs-mtp gvfs-smb gvfs-nfs \
+        xdg-terminal-exec mako dbus-broker \
+    && rm -rf /usr/lib/sysimage/cache/pacman/pkg/*
+
+# Pacman hooks create runtime state under /run, /tmp and /var (fontconfig
+# caches, ldconfig aux-cache, service dirs, ...). Remove it, as the base
+# image does: /var is machine-local state recreated by tmpfiles/services
+# at boot, and bootc lint warns about baked-in content there.
+# (/run/secrets and /run/.containerenv are build-runtime mounts, kept.)
+RUN find /run /tmp /var -mindepth 1 -maxdepth 1 ! -name secrets ! -name .containerenv -exec rm -rf {} +
+
+# Login greeter (greetd + tuigreet launches Hyprland after login).
+COPY configs/desktop/greetd/config.toml /etc/greetd/config.toml
+
+# Skeleton configs for new users.
+COPY configs/desktop/hypr/hyprland.conf /etc/skel/.config/hypr/hyprland.conf
+COPY configs/desktop/uwsm/env.d/90-wayland.conf /etc/skel/.config/uwsm/env.d/90-wayland.conf
+COPY configs/desktop/waybar/config.jsonc /etc/skel/.config/waybar/config.jsonc
+COPY configs/desktop/mako/config /etc/skel/.config/mako/config
+COPY configs/desktop/foot/foot.ini /etc/skel/.config/foot/foot.ini
+COPY configs/desktop/gtk-3.0/settings.ini /etc/skel/.config/gtk-3.0/settings.ini
+
+# XDG portals + Wayland session entry (for DMs other than greetd).
+COPY configs/desktop/xdg-desktop-portal/hyprland-portals.conf /usr/share/xdg-desktop-portal/hyprland-portals.conf
+COPY configs/desktop/sessions/hyprland.desktop /usr/share/wayland-sessions/hyprland.desktop
+
+# seatd needs to bind /run/seatd.sock on the composefs rootfs: the stock
+# unit's ProtectSystem=strict leaves /run read-only in its namespace.
+COPY configs/desktop/systemd/seatd-composefs.conf /etc/systemd/system/seatd.service.d/10-composefs.conf
+
+# Enable units, failing loud if any is missing. pipewire/wireplumber are
+# user units, enabled --global (offline, in the image). seatd is a hard
+# dependency of Hyprland's aquamarine backend.
+RUN set -eux; \
+    systemctl cat greetd.service >/dev/null; \
+    systemctl cat seatd.service >/dev/null; \
+    systemctl cat bluetooth.service >/dev/null; \
+    systemctl cat NetworkManager.service >/dev/null; \
+    systemctl enable greetd.service seatd.service bluetooth.service NetworkManager.service; \
+    systemctl --global cat pipewire.socket >/dev/null; \
+    systemctl --global cat pipewire-pulse.socket >/dev/null; \
+    systemctl --global cat wireplumber.service >/dev/null; \
+    systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service
+
+LABEL containers.bootc=1 \
+      org.opencontainers.image.title="Arch Linux bootc desktop" \
+      org.opencontainers.image.description="Arch Linux bootc desktop image (Shape A, Hyprland/composefs-native)" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENV container=oci
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]
+
+RUN bootc container lint --no-truncate

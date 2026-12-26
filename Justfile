@@ -29,7 +29,7 @@ build-sealed: build
 # Print the image size.
 [group('build')]
 inspect:
-    podman image inspect {{base_image}} --format '{{.Size}} bytes'
+    podman image inspect {{base_image}} --format '{{{{.Size}}}} bytes'
 
 # Run bootc's static image lints (expected: only the chcon warning).
 [group('check')]
@@ -63,3 +63,28 @@ disk:
 [group('clean')]
 clean:
     rm -rf test/tmp test/.keys
+
+# Desktop variant (Shape A) ---------------------------------------------------
+
+desktop_image := "localhost/arch-bootc-desktop:latest"
+
+# Build the desktop image (derived from the base image).
+[group('build')]
+build-desktop: build
+    podman build --build-arg BASE={{base_image}} -f Containerfile.desktop -t {{desktop_image}} .
+
+# Run bootc's static image lints on the desktop image.
+[group('check')]
+lint-desktop:
+    podman run --rm {{desktop_image}} bootc container lint --no-truncate
+
+# Boot the desktop image ephemerally (bcvk) and assert Hyprland/greetd.
+[group('check')]
+test-desktop-boot: build-desktop
+    ./test/desktop-test.sh
+
+# Install the desktop image to a qcow2 disk (kept for manual boot/testing).
+[group('disk')]
+disk-desktop:
+    mkdir -p test/tmp
+    bcvk to-disk --format qcow2 --disk-size {{disk_size}} {{desktop_image}} test/tmp/arch-bootc-desktop.qcow2
