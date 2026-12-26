@@ -88,3 +88,22 @@ test-desktop-boot: build-desktop
 disk-desktop:
     mkdir -p test/tmp
     bcvk to-disk --format qcow2 --disk-size {{disk_size}} {{desktop_image}} test/tmp/arch-bootc-desktop.qcow2
+
+# Omarchy variant (full) -------------------------------------------------------
+
+omarchy_image := "localhost/arch-bootc-omarchy:latest"
+
+# Build the Omarchy image (derived from the base image; full 4.6.3 payload).
+[group('build')]
+build-omarchy: build
+    podman build --build-arg BASE={{base_image}} -f Containerfile.omarchy -t {{omarchy_image}} .
+
+# Run bootc's static image lints on the Omarchy image.
+[group('check')]
+lint-omarchy:
+    podman run --rm {{omarchy_image}} bootc container lint --no-truncate
+
+# Boot the Omarchy image ephemerally (bcvk) and assert payload/greetd/queue.
+[group('check')]
+test-omarchy-boot: build-omarchy
+    ./test/omarchy-test.sh

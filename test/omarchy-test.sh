@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+#
+# Smoke test for the Omarchy variant:
+#   boot localhost/arch-bootc-omarchy:latest ephemerally via bcvk, wait for
+#   SSH, then assert the Omarchy payload, greetd splash login and the
+#   first-boot hardware queue are present inside the VM.
+#
+# bcvk runs the VM with no display (-display none): greetd's splash greeter
+# cannot open DRM in the VM, so this asserts binaries, packages, config and
+# units only - NOT a live greeter session. An ephemeral boot has no tty1
+# user flow either; no user is baked into the image by design.
+#
+# Requirements: podman, bcvk, qemu/KVM (via bcvk).
+# The Omarchy image must already be built, e.g. with `just build-omarchy`.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+OMARCHY_IMAGE="${OMARCHY_IMAGE:-localhost/arch-bootc-omarchy:latest}"
+VM_NAME="arch-omarchy-test"
+
+log() { printf '\n==> %s\n' "$*"; }
+fail() { printf '\nFAIL: %s\n' "$*" >&2; exit 1; }
+
+cleanup() {
+    # Always stop the ephemeral VM container (it also removes itself: --rm).
+    podman stop "$VM_NAME" >/dev/null 2>&1 || true
+    podman rm -f "$VM_NAME" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+check() {
+    local desc="$1" expected="$2" actual="$3"
+    # bcvk ssh output carries CRLF; ssh_vm strips it, strip again defensively.
+    actual="${actual%$'\r'}"
+    if [ "$expected" != "$actual" ]; then
+        fail "${desc}: expected [${expected}], got [${actual}]"
+    fi
+    echo "OK: ${desc} = ${actual}"
+}
+
+ssh_vm() {
+    # `bcvk ephemeral ssh NAME '<remote command>'`: NAME is the podman
+    # container bcvk created (SSH goes root@127.0.0.1:2222 inside it, using
+    # the keypair --ssh-keygen injected). bcvk also waits for SSH readiness
+    # internally on each call. Strip CRLF from ALL ssh output.
+    bcvk ephemeral ssh "$VM_NAME" "$@" | tr -d '\r'
+}
+
+wait_ssh() {
+    local i
+    for ((i = 0; i < 120; i++)); do
+        if ssh_vm true 2>/dev/null; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+command -v podman >/dev/null || fail "podman not found on PATH"
+command -v bcvk >/dev/null || fail "bcvk not found on PATH"
+
+log "Booting ${OMARCHY_IMAGE} ephemerally via bcvk"
+podman rm -f "$VM_NAME" >/dev/null 2>&1 || true
+bcvk ephemeral run -d --rm --ssh-keygen --name "$VM_NAME" "$OMARCHY_IMAGE"
+
+log "Waiting for SSH"
+wait_ssh || fail "SSH did not come up within timeout"
+
+log "Checking Omarchy binary"
+omarchy_bin="$(ssh_vm 'command -v omarchy')" || fail "command -v omarchy failed (binary missing)"
+echo "OK: omarchy at ${omarchy_bin}"
+
+log "Checking Omarchy packages"
+packages="$(ssh_vm 'pacman -Q omarchy omarchy-settings hyprland quickshell')" \
+    || fail "pacman -Q failed (a required package is missing)"
+echo "$packages"
+
+log "Checking Hyprland bootstrap and skeleton Lua config"
+ssh_vm 'test -f /usr/share/omarchy/default/hypr/bootstrap.lua' \
+    || fail "/usr/share/omarchy/default/hypr/bootstrap.lua missing"
+echo "OK: /usr/share/omarchy/default/hypr/bootstrap.lua exists"
+ssh_vm 'test -f /etc/skel/.config/hypr/hyprland.lua' \
+    || fail "/etc/skel/.config/hypr/hyprland.lua missing"
+echo "OK: /etc/skel/.config/hypr/hyprland.lua exists"
+
+log "Checking greetd splash login config"
+greetd_conf="$(ssh_vm 'cat /etc/greetd/config.toml')" \
+    || fail "cannot read /etc/greetd/config.toml"
+case "$greetd_conf" in
+    *splash/greeter*) echo "OK: greetd config contains splash/greeter" ;;
+    *) fail "greetd config does not contain splash/greeter: ${greetd_conf}" ;;
+esac
+case "$greetd_conf" in
+    *omarchy-login*) echo "OK: greetd config contains omarchy-login" ;;
+    *) fail "greetd config does not contain omarchy-login: ${greetd_conf}" ;;
+esac
+
+log "Checking greetd and seatd are enabled"
+for unit in greetd seatd; do
+    state="$(ssh_vm "systemctl is-enabled ${unit}")" || fail "systemctl is-enabled ${unit} failed"
+    check "${unit}" "enabled" "$state"
+done
+
+log "Checking first-boot hardware queue is armed"
+# The queue file is consumed by omarchy-provision-hardware on first boot, so
+# it may already be gone (or the unit may have retired the manifest) by the
+# time SSH is up. Accept either: queue still armed, OR the provision unit
+# already ran (target.booted present / wants symlink gone).
+armed=false
+if ssh_vm 'test -s /var/lib/omarchy/image/deferred-steps'; then
+    echo "OK: /var/lib/omarchy/image/deferred-steps is non-empty"
+    armed=true
+elif ssh_vm 'test -e /var/lib/omarchy/image/target.booted || ! test -L /etc/systemd/system/multi-user.target.wants/omarchy-provision-hardware.service'; then
+    echo "OK: first-boot queue already consumed (provision unit ran)"
+    armed=true
+fi
+if [ "$armed" != "true" ]; then
+    fail "first-boot queue not armed and provision unit did not run (no deferred-steps, no target.booted, wants symlink still present)"
+fi
+
+log "Waiting for systemd to reach running"
+state=""
+for ((i = 0; i < 120; i++)); do
+    state="$(ssh_vm 'systemctl is-system-running' || true)"
+    state="${state%$'\r'}"
+    case "$state" in
+        running) break ;;
+    esac
+    sleep 1
+done
+if [ "$state" != "running" ]; then
+    echo "system state: ${state}" >&2
+    echo "failed units:" >&2
+    ssh_vm 'systemctl --failed --no-legend --no-pager' >&2 || true
+    fail "expected system state [running], got [${state}]"
+fi
+echo "OK: system state = running"
+
+log "Checking zero failed units"
+failed="$(ssh_vm 'systemctl --failed --no-legend --no-pager')" \
+    || fail "systemctl --failed failed"
+if [ -n "$failed" ]; then
+    echo "failed units:" >&2
+    echo "$failed" >&2
+    fail "expected zero failed units"
+fi
+echo "OK: zero failed units"
+
+log "All Omarchy checks passed"

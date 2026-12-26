@@ -1,0 +1,261 @@
+# syntax=docker/dockerfile:1
+#
+# Arch Linux bootc Omarchy variant (full) - derived from the BASE image.
+#
+# Build:
+#   podman build --build-arg BASE=localhost/arch-bootc:latest \
+#       -f Containerfile.omarchy -t localhost/arch-bootc-omarchy:latest .
+#
+# Base + the full Omarchy 4.6.3 package list from the [omarchy] stable repo
+# (pkgs.omarchy.org/stable, repo listed first) + the upstream payload setup
+# (omarchy-apply-system --defer-provisioning --first-install), which defers
+# hardware setup to first boot under the image manifest in
+# /var/lib/omarchy/image/target. No human user is baked in (same as Shape A):
+# create one after install (`useradd -m dan`). The initramfs from the base
+# image is reused unchanged (bootc/systemd-boot chain, not limine/mkinitcpio);
+# omarchy-boot-secure ships in the package list but its setup is not run here.
+
+ARG BASE=localhost/arch-bootc:latest
+
+FROM ${BASE}
+
+SHELL ["/bin/bash", "-c"]
+
+# Vendored Omarchy pacman channel config (configs/omarchy/, from the omedora
+# tree's default/pacman/), the master signing key, and the package list.
+# Staged under /tmp and removed after the package install: the build must be
+# reproducible from this repo alone (no fetch from omedora-inspect at build).
+COPY configs/omarchy/pacman-stable.conf /tmp/omarchy-build/pacman.conf
+COPY configs/omarchy/mirrorlist-stable /tmp/omarchy-build/mirrorlist
+COPY configs/omarchy/keys/omarchy-master.asc /tmp/omarchy-build/omarchy-master.asc
+COPY build_files/omarchy-packages.txt /tmp/omarchy-build/omarchy-packages.txt
+
+# The image's pacman IS the Omarchy-channel pacman (repo first: [omarchy]
+# ships newer hyprland/quickshell/...). The upstream template lacks the bootc
+# sysimage relocation, so re-apply it here (same edits as the base image's
+# relocate-pacman.sh): DBPath/CacheDir/LogFile into /usr/lib/sysimage, and no
+# DownloadUser line (the alpm sandbox user fails under container builds).
+# Omarchy-channel bootstrap order matters: init the keyring, add and locally
+# sign the master key, THEN install the pinned omarchy-keyring package from a
+# verified local file, then populate from the installed keyrings. The sync
+# DBs downloaded here are deleted again at the end of this step: pacman keeps
+# a newer-timestamped local sync DB over an older server DB, so DBs baked
+# into this layer from a transient mirror snapshot would poison later steps
+# (observed: stable-mirror briefly served a newer extra snapshot whose
+# libdisplay-info/hyprgraphics sonames no longer match the Omarchy builds).
+# The install step's -Syu downloads fresh DBs and bakes those into its layer.
+RUN set -euxo pipefail; \
+    install -m 0644 /tmp/omarchy-build/pacman.conf /etc/pacman.conf; \
+    install -m 0644 /tmp/omarchy-build/mirrorlist /etc/pacman.d/mirrorlist; \
+    sed -i \
+        -e 's|^#\?DBPath.*|DBPath = /usr/lib/sysimage/lib/pacman/|' \
+        -e 's|^#\?CacheDir.*|CacheDir = /usr/lib/sysimage/cache/pacman/pkg/|' \
+        -e 's|^#\?LogFile.*|LogFile = /usr/lib/sysimage/log/pacman.log|' \
+        -e '/^DownloadUser/d' \
+        /etc/pacman.conf; \
+    for kv in \
+        'DBPath = /usr/lib/sysimage/lib/pacman/' \
+        'CacheDir = /usr/lib/sysimage/cache/pacman/pkg/' \
+        'LogFile = /usr/lib/sysimage/log/pacman.log'; do \
+        key=${kv%% =*}; \
+        grep -q "^${key} " /etc/pacman.conf || sed -i "/^\[options\]/a ${kv}" /etc/pacman.conf; \
+    done; \
+    grep -E '^(DBPath|CacheDir|LogFile) = /usr/lib/sysimage/' /etc/pacman.conf; \
+    if grep -q '^DownloadUser' /etc/pacman.conf; then \
+        echo 'FAIL: DownloadUser line survived in /etc/pacman.conf' >&2; exit 1; \
+    fi; \
+    pacman -Sy --noconfirm; \
+    pacman-key --init; \
+    pacman-key --add /tmp/omarchy-build/omarchy-master.asc; \
+    pacman-key --lsign-key 68B3537F39A313B3E574D06777193F152BDBE6A6; \
+    curl -fsSL -o /tmp/omarchy-build/omarchy-keyring-20261203-2-any.pkg.tar.zst \
+        https://pkgs.omarchy.org/stable/x86_64/omarchy-keyring-20261203-2-any.pkg.tar.zst; \
+    printf '%s  %s\n' \
+        'a931412ec90e676bba5c22d3a17435df47850e6e5664c23e24daec83446998ab' \
+        '/tmp/omarchy-build/omarchy-keyring-20261203-2-any.pkg.tar.zst' \
+        | sha256sum -c -; \
+    pacman -U --noconfirm /tmp/omarchy-build/omarchy-keyring-20261203-2-any.pkg.tar.zst; \
+    pacman-key --populate omarchy archlinux; \
+    rm -rf /usr/lib/sysimage/lib/pacman/sync/*
+
+# Full package list (181 upstream base names + omarchy + omarchy-settings;
+# omarchy-keyring handled by the bootstrap above, not this -S list).
+# Expect a long install (~1000 packages, google-chrome/libreoffice-fresh/...).
+# google-chrome and superwhisper-bin ship /opt/... and own the /opt directory,
+# which conflicts with the base image's /opt symlink into /var ("exists in
+# filesystem") - and files under a symlinked /opt would land in machine-local
+# /var/opt and be lost. Replace it with a real directory (upstream layout).
+RUN set -euxo pipefail; \
+    if [ -L /opt ]; then rm /opt; install -d -m 0755 /opt; fi; \
+    mapfile -t pkgs < <(grep -vE '^[[:space:]]*(#|$)' /tmp/omarchy-build/omarchy-packages.txt); \
+    printf 'Installing %s packages from the Omarchy list\n' "${#pkgs[@]}"; \
+    pacman -Syu --noconfirm --needed "${pkgs[@]}"; \
+    rm -rf /usr/lib/sysimage/cache/pacman/pkg/*; \
+    rm -rf /tmp/omarchy-build; \
+    find /run /tmp /var -mindepth 1 -maxdepth 1 ! -name secrets ! -name .containerenv -exec rm -rf {} +
+
+# Upstream payload setup. The manifest (root-owned, 700 dir / 600 file)
+# declares an image build for x86: while it exists, omarchy-apply-hardware
+# queues every hardware leaf to /var/lib/omarchy/image/deferred-steps and
+# arms omarchy-provision-hardware.service for the machine's first boot, and
+# system setup runs user-less (--defer-provisioning). login/all.sh inside
+# apply-system writes greetd's config via omarchy-system-login --reset
+# (splash greeter, omarchy-login PAM) - do not run it again here.
+# DECISION (build hazards): snapper.sh's create-config needs a btrfs
+# subvolume/D-Bus and fails in the container
+# ("org.freedesktop.DBus.Error.FileNotFound"), so the snapper test seam
+# (OMARCHY_SNAPPER_CONFIGURE_TEST=1: empty config, then template installed)
+# is set here. Firewall MUST be OMARCHY_FIREWALL_RULES_ONLY=1: without it
+# firewall.sh sets ENABLED=yes in ufw.conf and enables ufw.service, and its
+# baked rules (default deny incoming; only LocalSend 53317 and docker DNS
+# allowed - no SSH) then drop bcvk's forwarded port 22 at boot
+# ([UFW BLOCK] ... DPT=22 in the journal), so `bcvk ephemeral ssh` never
+# connects and the boot test hangs at "Waiting for SSH". RULES_ONLY=1 is the
+# upstream image-build contract (see firewall.sh's own comment): the same
+# rules are pre-baked but ENABLED=no and ufw.service stays disabled. If you
+# ever want the firewall active in the image, also allow SSH for the test
+# (ufw allow 22/tcp) or bcvk cannot get in.
+RUN set -euxo pipefail; \
+    trap 'rm -f /tmp/omarchy-apply-system.log' EXIT; \
+    install -d -m 0700 /var/lib/omarchy/image; \
+    printf 'format=1\nplatform=x86\n' > /var/lib/omarchy/image/target; \
+    chown root:root /var/lib/omarchy/image /var/lib/omarchy/image/target; \
+    chmod 0700 /var/lib/omarchy/image; \
+    chmod 0600 /var/lib/omarchy/image/target; \
+    rc=0; \
+    OMARCHY_LOG_TO_STDOUT=1 OMARCHY_SNAPPER_CONFIGURE_TEST=1 \
+        OMARCHY_FIREWALL_RULES_ONLY=1 omarchy-apply-system --defer-provisioning --first-install \
+        > /tmp/omarchy-apply-system.log 2>&1 || rc=$?; \
+    cat /tmp/omarchy-apply-system.log; \
+    if [ "$rc" -ne 0 ]; then \
+        echo "FAIL: omarchy-apply-system exited rc=${rc} (see log above)" >&2; exit "$rc"; \
+    fi
+
+# bootc adaptation of the first-boot hardware queue: upstream ends it by
+# rebuilding the boot images (limine-mkinitcpio / mkinitcpio -P) once a deferred
+# step touched the initramfs inputs - which fix-fkeys.sh always does by writing
+# /etc/modprobe.d/omarchy-toprow.conf. On a bootc image that cannot work: /usr
+# is read-only at runtime, the boot images belong to the image, the base ships
+# a dracut initramfs (no mkinitcpio presets) and there is no Limine ESP, so
+# omarchy-provision-hardware.service fails every boot ("Initramfs rebuild
+# failed" / "FAT32 EFI system partition not found") and systemd stays degraded.
+# The patch keeps all deferred hardware steps running on first boot and only
+# skips the local rebuild (boot image changes belong to a bootc image build).
+COPY build_files/patch-omarchy-provision-bootc.py /tmp/patch-omarchy-provision-bootc.py
+RUN set -euxo pipefail; \
+    python3 /tmp/patch-omarchy-provision-bootc.py; \
+    rm -f /tmp/patch-omarchy-provision-bootc.py; \
+    bash -n /usr/bin/omarchy-provision-hardware; \
+    grep -q 'bootc: skipping local initramfs rebuild' /usr/bin/omarchy-provision-hardware
+
+# Wayland session entry for DMs other than greetd (upstream content from
+# default/wayland-sessions/omarchy.desktop; omarchy-settings also ships one
+# under the odd /usr/local/share path, greetd does not use either).
+COPY configs/omarchy/sessions/omarchy.desktop /usr/share/wayland-sessions/omarchy.desktop
+
+# seatd needs to bind /run/seatd.sock on the composefs rootfs (same drop-in
+# as Shape A, duplicated here so the variants stay independent).
+COPY configs/omarchy/systemd/seatd-composefs.conf /etc/systemd/system/seatd.service.d/10-composefs.conf
+
+# Post-apply fixups and guards, all fail-loud:
+# - apply-system's post-install step overwrites /etc/pacman.conf with the
+#   upstream template whole (omarchy-apply-pacman), which would undo the
+#   sysimage relocation and restore DownloadUser: re-apply it, drop .baks.
+# - The keyring made above is BUILD-time only (verification of the packages
+#   just installed). The final image must not carry a shared master keyring:
+#   remove /etc/pacman.d/gnupg (omarchy-keyring's tmpfiles recreates the
+#   empty dir at boot) and leave the first-boot keyring request file, so
+#   omarchy-provision-hardware creates this machine's own keyring before
+#   any deferred step. Upstream's post-install only writes that request on
+#   aarch64; on x86 we write it explicitly (same path/mode) because the
+#   build keyring is removed here - one-line revert if that ever changes.
+# - seatd is not in apply-system's enable list: enable it (guarded by cat).
+# - bootc/systemd-boot adaptations (upstream assumes a Limine+btrfs+snapper
+#   mutable install; none of that holds here):
+#   * NetworkManager ON, systemd-networkd OFF. Upstream retired networkd in
+#     its deferred hardware step (install/hardware/network.sh), but deferring
+#     it left BOTH stacks enabled for the whole first boot - networkd held
+#     the only interface/RTC while first-boot provisioning ran, and SSH
+#     never came up in the ephemeral test. Enable NM now (already enabled
+#     by enable-services), disable the networkd units here instead, so the
+#     first boot is networkd-free from the start. (resolved stays: NM uses
+#     it via resolv.conf management, upstream keeps it too.)
+#   * limine-snapper-sync OFF. snapper.sh enabled it because
+#     omarchy-boot-backend answers "limine" (limine-entry-tool is installed
+#     by the package list) - but this image boots via bootc/systemd-boot with
+#     no Limine ESP and no btrfs subvolumes, so the watcher can only fail.
+#     Disable it; boot entries are bootc's job. (snapper-cleanup.timer
+#     stays enabled: config-only, harmless without subvolumes.)
+# - Guards: deferred queue armed, request file present, greetd splash
+#   config, skel Lua config, no baked gnupg keys, provision unit armed,
+#   every enabled unit exists.
+RUN set -euxo pipefail; \
+    sed -i \
+        -e 's|^#\?DBPath.*|DBPath = /usr/lib/sysimage/lib/pacman/|' \
+        -e 's|^#\?CacheDir.*|CacheDir = /usr/lib/sysimage/cache/pacman/pkg/|' \
+        -e 's|^#\?LogFile.*|LogFile = /usr/lib/sysimage/log/pacman.log|' \
+        -e '/^DownloadUser/d' \
+        /etc/pacman.conf; \
+    for kv in \
+        'DBPath = /usr/lib/sysimage/lib/pacman/' \
+        'CacheDir = /usr/lib/sysimage/cache/pacman/pkg/' \
+        'LogFile = /usr/lib/sysimage/log/pacman.log'; do \
+        key=${kv%% =*}; \
+        grep -q "^${key} " /etc/pacman.conf || sed -i "/^\[options\]/a ${kv}" /etc/pacman.conf; \
+    done; \
+    grep -E '^(DBPath|CacheDir|LogFile) = /usr/lib/sysimage/' /etc/pacman.conf; \
+    if grep -q '^DownloadUser' /etc/pacman.conf; then \
+        echo 'FAIL: DownloadUser line restored by omarchy-apply-pacman' >&2; exit 1; \
+    fi; \
+    rm -f /etc/pacman.conf.bak /etc/pacman.d/mirrorlist.bak; \
+    install -m 0644 /dev/null /var/lib/omarchy/image/pacman-keyring; \
+    rm -rf /etc/pacman.d/gnupg /etc/pacman.d/gnupg.omarchy-next; \
+    rm -f /etc/pacman.d/gnupg.omarchy-next.lock /etc/pacman.d/gnupg.omarchy-next.done /etc/pacman.d/gnupg.omarchy-next.log; \
+    systemctl cat seatd.service >/dev/null; \
+    systemctl enable seatd.service; \
+    systemctl cat NetworkManager.service >/dev/null; \
+    systemctl disable systemd-networkd.service systemd-networkd.socket \
+        systemd-networkd-varlink.socket systemd-networkd-varlink-metrics.socket \
+        systemd-networkd-resolve-hook.socket 2>/dev/null \
+        || for unit in systemd-networkd.service systemd-networkd.socket \
+            systemd-networkd-varlink.socket systemd-networkd-varlink-metrics.socket \
+            systemd-networkd-resolve-hook.socket; do \
+            systemctl disable "$unit" 2>/dev/null || true; \
+        done; \
+    systemctl mask systemd-networkd-wait-online.service 2>/dev/null || true; \
+    if systemctl cat limine-snapper-sync.service >/dev/null 2>&1; then \
+        systemctl disable limine-snapper-sync.service; \
+    fi; \
+    grep -q '^ENABLED=no$' /etc/ufw/ufw.conf; \
+    test ! -L /etc/systemd/system/multi-user.target.wants/ufw.service; \
+    test -s /var/lib/omarchy/image/deferred-steps; \
+    test -e /var/lib/omarchy/image/pacman-keyring; \
+    grep -q 'splash/greeter' /etc/greetd/config.toml; \
+    grep -q 'omarchy-login' /etc/greetd/config.toml; \
+    test -f /etc/skel/.config/hypr/hyprland.lua; \
+    test -f /usr/share/omarchy/default/hypr/bootstrap.lua; \
+    test ! -e /etc/pacman.d/gnupg; \
+    test -L /etc/systemd/system/multi-user.target.wants/omarchy-provision-hardware.service; \
+    for unit in \
+        greetd.service seatd.service NetworkManager.service \
+        cups.socket cups.path avahi-daemon.service \
+        linux-modules-cleanup.service docker.socket \
+        power-profiles-daemon.service systemd-oomd.service \
+        omarchy-shutdown-ramfs.timer; do \
+        systemctl cat "$unit" >/dev/null; \
+    done; \
+    rm -f /var/lib/omarchy/image/lock; \
+    find /run /tmp -mindepth 1 -maxdepth 1 ! -name secrets ! -name .containerenv -exec rm -rf {} +; \
+    find /var -mindepth 1 -maxdepth 1 ! -name lib -exec rm -rf {} +; \
+    find /var/lib -mindepth 1 -maxdepth 1 ! -name omarchy -exec rm -rf {} +
+
+LABEL containers.bootc=1 \
+      org.opencontainers.image.title="Arch Linux bootc Omarchy" \
+      org.opencontainers.image.description="Arch Linux bootc image with the full Omarchy 4.6.3 payload (deferred first-boot hardware provisioning)" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENV container=oci
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]
+
+RUN bootc container lint --no-truncate

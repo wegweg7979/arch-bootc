@@ -282,3 +282,70 @@ build on.
 No human user is baked into the image. After installing, create one
 (`useradd -m dan`, plus any groups/session setup), or provision the user via
 first-boot before logging in.
+
+## Omarchy variant (full)
+
+`Containerfile.omarchy` derives the **full** Omarchy image from the **base**
+image (`localhost/arch-bootc:latest`, not the desktop variant):
+
+```bash
+just build-omarchy     # localhost/arch-bootc-omarchy:latest (depends on `build`)
+just lint-omarchy      # bootc container lint
+just test-omarchy-boot # ephemeral bcvk boot + payload/greetd/first-boot asserts
+```
+
+It installs the full Omarchy 4.6.3 package list (181 upstream base names from
+`install/omarchy-base.packages`, vendored in-repo as
+`build_files/omarchy-packages.txt`, plus `omarchy` and `omarchy-settings`;
+nothing is pruned) from the `[omarchy]` stable repo
+(`https://pkgs.omarchy.org/stable/$arch`, listed first in pacman.conf), then
+runs the upstream payload setup
+(`omarchy-apply-system --defer-provisioning --first-install`) under an image
+manifest at `/var/lib/omarchy/image/target`. The image's pacman is the
+Omarchy-channel pacman with the bootc sysimage relocation re-applied
+(`DBPath`/`CacheDir`/`LogFile` in `/usr/lib/sysimage`, no `DownloadUser`).
+`google-chrome`/`superwhisper-bin` ship `/opt`, so the base image's
+`/opt`→`/var/opt` symlink is replaced with a real directory in this variant.
+Expect a 6–9 GB image and a long build (~1000 packages).
+
+First-boot flow: hardware setup is **deferred** — the build queues every
+hardware leaf in `/var/lib/omarchy/image/deferred-steps` and arms
+`omarchy-provision-hardware.service`, which runs the queue on the machine it
+actually boots on. The pacman keyring used to verify packages at build time
+is **not** shipped (no shared master key): `/etc/pacman.d/gnupg` is removed
+from the image and a keyring request file is left behind, so first boot
+creates this machine's own keyring before any deferred step. Login is
+upstream **greetd** with the splash greeter (`default_session` =
+`splash/greeter`, PAM service `omarchy-login`, written by
+`omarchy-system-login --reset` during the build); there is no SDDM. A
+`/usr/share/wayland-sessions/omarchy.desktop` entry is also installed for
+other DMs.
+
+No human user is baked in, and no first-boot owner provisioning is seeded.
+After installing, create one (`useradd -m dan`, plus any groups/session
+setup) — the same post-install step as the other variants. In the ephemeral
+bcvk test the splash greeter gets no DRM device; that failure is expected
+and the test asserts config/units/packages only.
+
+Two bootc adaptations are baked into this variant (both were found by
+booting the image under bcvk):
+
+- **Firewall rules pre-baked, UFW left disabled.**
+  `omarchy-apply-system` runs with `OMARCHY_FIREWALL_RULES_ONLY=1` (the
+  upstream image-build contract in `install/config/firewall.sh`): the UFW
+  rules are written (default deny incoming, LocalSend 53317, docker DNS) but
+  `/etc/ufw/ufw.conf` stays `ENABLED=no` and `ufw.service` is not enabled.
+  Without that flag the build enables UFW, whose default-deny rules allow no
+  SSH — so on boot UFW drops the VM's forwarded port 22 and `bcvk ephemeral
+  ssh` never connects. Enable it later with `ufw --force enable` (and
+  `ufw allow 22/tcp` first if you need SSH).
+- **First-boot hardware queue skips the local initramfs rebuild.**
+  The deferred hardware steps do run on first boot and persist under `/etc`,
+  and the machine's own pacman keyring is created, but upstream's closing
+  `mkinitcpio -P` / `limine-mkinitcpio` step cannot work on bootc: `/usr` is
+  read-only, the boot images belong to the image (dracut initramfs, no
+  mkinitcpio presets, no Limine ESP). `build_files/patch-omarchy-provision-bootc.py`
+  patches `/usr/bin/omarchy-provision-hardware` to log
+  `bootc: skipping local initramfs rebuild` and finish cleanly instead of
+  failing every boot; initramfs-level hardware changes belong in a bootc
+  image build, not a runtime rebuild.
