@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+#
+# TEST ONLY: derived image used for the local end-to-end upgrade test.
+# Adds a root SSH key and allows plain-HTTP to the test registry reached
+# through QEMU's user-mode networking gateway (10.0.2.2:5555).
+#
+# Build with the repo root as context:
+#   podman build -f test/Containerfile.dev --build-arg TEST_VERSION=v1 \
+#       -t localhost/arch-bootc-dev:v1 .
+ARG BASE=localhost/arch-bootc:latest
+ARG TEST_VERSION=v1
+ARG TEST_REGISTRY=10.0.2.2:5555
+FROM ${BASE}
+ARG TEST_VERSION
+ARG TEST_REGISTRY
+
+COPY test/.keys/id_ed25519.pub /etc/ssh/authorized_keys/root
+RUN install -d -m 0755 /etc/ssh/sshd_config.d /etc/containers/registries.conf.d && \
+    chmod 600 /etc/ssh/authorized_keys/root && \
+    printf '%s\n' 'AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/authorized_keys/%u' \
+        > /etc/ssh/sshd_config.d/10-test-auth.conf && \
+    printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "${TEST_REGISTRY}" \
+        > /etc/containers/registries.conf.d/000-test-registry.conf
+
+# Test payload: /usr is updated in place, default /etc config should be
+# three-way merged across upgrades, /var persists across upgrades.
+RUN printf '%s\n' "${TEST_VERSION}" > /usr/share/arch-bootc-test-version && \
+    printf 'default from %s\n' "${TEST_VERSION}" > /etc/arch-bootc-test-pkg.conf && \
+    printf 'default from %s\n' "${TEST_VERSION}" > /etc/arch-bootc-test-local.conf

@@ -1,0 +1,6 @@
+# Defaults for `bootc install to-disk`.
+[install]
+discoverable-partitions = true
+
+[install.filesystem.root]
+type = "ext4"

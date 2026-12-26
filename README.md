@@ -1,0 +1,252 @@
+# arch-bootc
+
+A working, minimal **Arch Linux** image-based OS built with
+[`bootc`](https://github.com/bootc-dev/bootc), using the composefs-native
+backend and `systemd-boot`.
+
+This is an exploration/prototype base image: it is bootable, installable,
+upgradeable and rollback-capable, and it can be built as a sealed UKI image
+that boots with Secure Boot enabled. It is meant to be the base layer for a
+real Arch desktop distro (e.g. a hurunagus/Omarchy image), not a finished
+desktop itself.
+
+Status: **verified working locally on QEMU/KVM**
+(Fedora 45 host, rootless podman 6.2.1, bcvk 0.22.0, QEMU 11.1.4).
+
+## What was verified
+
+| Test | Result |
+| --- | --- |
+| `podman build` (rootless, bootc v1.17.5 built from source) | passes, image ~1.5 GiB |
+| `bootc container lint --no-truncate` | 13 checks pass, 1 skipped, 1 warning (`chcon` missing; SELinux not used on Arch) |
+| Ephemeral boot (`bcvk ephemeral test-basic`) | `running`, 0 failed units |
+| Install to disk (`bcvk to-disk`, UEFI/GPT, ext4 + fs-verity, systemd-boot, composefs-native) | boots, SSH/network/DNS work, root is read-only overlay with `verity=require` |
+| `bootc upgrade` v1 -> v2 via local registry | stages and boots v2; `/usr` updated; `/etc` new defaults applied, local modifications preserved; `/var` persists; `/usr` overlay discarded |
+| `bootc rollback` v2 -> v1 | boots v1 again; `/etc` local edits and `/var` state preserved |
+| Sealed image + Secure Boot (`Containerfile.sealed`, OVMF with custom PK/KEK/db) | `Secure Boot: enabled (user)`, `bootType: Uki`, `verity` enforced, `/etc` writable, 0 failed units |
+
+Test scripts:
+
+- `./test/upgrade-test.sh` — installs a test overlay, boots it, publishes v2
+  to a local registry, upgrades, verifies `/usr`/`/etc`/`/var` semantics,
+  rolls back, verifies again.
+- `./test/sealed-test.sh` — builds a sealed image from a test overlay, installs
+  it, enrolls test PK/KEK/db into OVMF vars, boots under Secure Boot and
+  checks the UKI boot.
+
+## Quick start
+
+Prerequisites on the host: `podman` (rootless is fine), `bcvk`
+(`cargo install --locked --git https://github.com/bootc-dev/bcvk bcvk` or a
+release binary), `qemu-system-x86_64` with KVM, OVMF
+(`/usr/share/edk2/ovmf/OVMF_CODE*.fd`), `just`, `ssh`.
+
+```bash
+just build          # build localhost/arch-bootc:latest
+just lint           # bootc container lint
+just test-boot      # ephemeral boot smoke test via bcvk
+just test-upgrade   # full install/upgrade/rollback test (local registry on :5555)
+```
+
+Manual install to a disk image and boot:
+
+```bash
+mkdir -p test/tmp
+bcvk to-disk --format qcow2 --disk-size 12G \
+    localhost/arch-bootc:latest test/tmp/arch-bootc.qcow2
+```
+
+The image defaults to `ext4` root and discoverable partitions
+(`/usr/lib/bootc/install/00-arch.toml`); override with
+`bcvk to-disk --filesystem btrfs ...` if desired. `systemd-boot` is selected
+automatically for the composefs backend.
+
+### Tests
+
+`test/upgrade-test.sh` needs nothing beyond the base prerequisites. It starts
+a registry on `127.0.0.1:5555` (port `5555` is used because the host's `5000`
+was taken), generates `test/.keys/id_ed25519`, builds test overlay images
+from `test/Containerfile.dev`, and creates all VMs/disks under `test/tmp/`.
+
+`test/sealed-test.sh` additionally needs `openssl`, `uuidgen`,
+`virt-fw-vars` (Python package `virt-firmware`, e.g.
+`uv tool install virt-firmware` or `pip install virt-firmware`) and generates
+test keys under `secrets/` if not present.
+
+## Image design
+
+The image starts from the official `docker.io/archlinux:latest` container and
+does the following:
+
+- **bootc from source** — Arch has no official `bootc` package (AUR only).
+  `Containerfile` builds upstream `bootc` at pinned `BOOTC_VERSION`
+  (currently `v1.17.5`) in a builder stage with
+  `--no-default-features --features install-to-disk`, because Arch has no
+  SELinux. Only the installed files are copied into the final image.
+- **pacman state in `/usr/lib/sysimage`** — `DBPath`, `CacheDir` and `LogFile`
+  move from `/var` to `/usr/lib/sysimage` (`build_files/relocate-pacman.sh`),
+  so the package database always matches the booted image. `DownloadUser` is
+  removed. At runtime the root is read-only; use `bootc usroverlay` for
+  temporary changes or derive a new image.
+- **Minimal package set** — `base`, `linux`, `linux-firmware`, `dracut`,
+  `ostree`, `podman`, `skopeo`, `openssh`, `dbus`, `shadow`, filesystem tools,
+  `bubblewrap`, `sbctl`. No desktop.
+- **composefs-native** — ships `/usr/lib/composefs/setup-root-conf.toml`
+  (`[etc] mount = "bind"`, `[var] mount = "bind"`) and no ostree
+  `prepare-root.conf`, which makes `bootc install` select the composefs
+  backend automatically.
+- **`rw` kernel argument in `/usr/lib/bootc/kargs.d/10-rootfs-rw.toml`** — BLS
+  installs add `rw` themselves, but a UKI carries its own command line built
+  from `kargs.d`; without it the root partition and `/etc`/`/var` binds are
+  read-only (see `docs/RESEARCH.md`).
+- **initramfs** — dracut with `add_dracutmodules+=" bootc "` (module
+  `51bootc`, which mounts composefs and `/etc`/`/var` state) and
+  `systemdsystemunitdir=/usr/lib/systemd/system` for the usr-merged Arch
+  layout. Built into `/usr/lib/modules/$kver/initramfs.img`.
+- **filesystem layout** — `/boot` empty, `/var` empty in the image,
+  `/home`, `/root`, `/srv`, `/opt`, `/mnt` are symlinks into `/var`,
+  `/usr/local` stays a real directory (bootc guidance for derivable base
+  images). `/usr/lib/tmpfiles.d/bootc-base-dirs.conf` creates the `/var`
+  directories at boot.
+- **services** — `systemd-networkd` (DHCP on all ethernet), `systemd-resolved`,
+  `systemd-timesyncd`, `sshd` enabled; `systemd-firstboot` masked. Machine-id
+  is `uninitialized`, timezone UTC. Hostname is left transient (`archlinux`).
+- **install config** — `/usr/lib/bootc/install/00-arch.toml` sets default
+  `ext4` root and discoverable partitions.
+
+### Sealed image / Secure Boot
+
+`Containerfile.sealed` builds on the base image and:
+
+1. installs `systemd-ukify` and `sbsigntools` in a tools stage,
+2. signs `systemd-bootx64.efi` with the Secure Boot `db` key and replaces the
+   unsigned loader **in the sealed rootfs** (before computing the digest),
+3. splits the kernel and initramfs out of a copy of that rootfs into
+   `/kernel`,
+4. computes the composefs digest of the resulting rootfs and builds a UKI
+   with the digest in its command line, signed with `db`,
+5. ships the split rootfs (no raw kernel/initramfs) plus the UKI at
+   `/boot/EFI/Linux/<kver>.efi`.
+
+Usage:
+
+```bash
+mkdir -p secrets
+# secrets/db.key + secrets/db.crt = Secure Boot db key and certificate
+# (the certificate must be enrolled in firmware db, e.g. with sbctl or
+#  virt-fw-vars in a VM; no shim is shipped)
+just build-sealed
+```
+
+Then install as usual (`bcvk to-disk ... localhost/arch-bootc-sealed:latest`).
+The sealed image uses `systemd-boot` and a Type 2 BLS entry with `uki ...`.
+It boots with Secure Boot disabled too (unsigned trust chain, but the digest
+is still used); with Secure Boot enabled the firmware verifies the signed
+systemd-boot and UKI, and the UKI's embedded digest + fs-verity verifies the
+root filesystem.
+
+**Important:** the root digest is embedded in the UKI. Any derived image that
+changes `/usr` (installing packages, config, etc.) must be **re-sealed**: use
+the pattern from `bootc`'s own build (see
+`contrib/packaging/seal-uki` + `Dockerfile.upgrade` in the bootc repo):
+split the kernel out of the old UKI/image, apply changes, compute a new
+digest and build a new UKI, then place it in `/boot/EFI/Linux/`. The sealed
+image here is for a self-contained base; deriving from it without re-sealing
+will fail the digest verification.
+
+## Making a real Arch desktop distro on top
+
+Example derived image:
+
+```dockerfile
+FROM localhost/arch-bootc:latest
+RUN pacman -S --needed --noconfirm \
+        hyprland waybar foot networkmanager \
+        pipewire pipewire-pulse wireplumber \
+        flatpak \
+    && rm -rf /usr/lib/sysimage/cache/pacman/pkg/*
+RUN systemctl enable NetworkManager
+RUN bootc container lint --no-truncate
+```
+
+Notes and caveats for the full hurunagus/Omarchy port:
+
+- **Only one kernel** is allowed in `/usr/lib/modules` (`bootc container lint`
+  fatal check). Installing `linux-cachyos`/`linux-zen` must replace `linux`;
+  remove the old kernel dir. CachyOS has Arch repos (`cachyos` /
+  `cachyos-v3`) that can be added in a build stage; only the chosen kernel's
+  modules may remain.
+- **AUR packages**: build them in a builder stage (e.g. with a `makepkg`
+  user) and `pacman -U` the result in the image layer. `paru`/`yay` at runtime
+  won't work against a read-only root.
+- **Omarchy runtime scripts** assume a mutable Arch (`pacman -Syu`,
+  `omarchy-pkg-install`, `omarchy-update`). On bootc these must be replaced by
+  image builds + `bootc upgrade`; `bootc usroverlay` is only for temporary,
+  discarded changes. Flatpak works, but it writes under `/var` (machine state)
+  — preinstall flatpaks with a first-boot systemd unit or a `/var`-initialising
+  mechanism rather than baking `/var` content.
+- **`/etc` semantics** on composefs-native: `/etc` is a bind mount from the
+  deployment state directory seeded from the image at install; the upgrade
+  test confirmed new/changed default files from the new image appear and
+  local modifications are preserved.
+- **Re-sealing** is required for sealed images on every derived build.
+- **Secure Boot** requires enrolling your own key (`sbctl enroll-keys` in
+  firmware setup mode, or signing with a key already enrolled). Arch has no
+  Microsoft-signed shim path; the image replaces `systemd-boot` itself with a
+  signed copy for sealed images (unsealed images ship the unsigned loader and
+  need Secure Boot off or your own signed loader).
+- **Not tested here**: bare-metal UEFI installs (including real firmware
+  quirks), btrfs root (should work: `--filesystem btrfs`; fs-verity is
+  supported), xfs (`--allow-missing-verity`), LUKS/TPM (`--block-setup
+  tpm2-luks` is experimental/not recommended upstream), aarch64 (only x86_64
+  is tested; the sealed build hardcodes x64 loader paths), image signing with
+  cosign, rechunking/CI publishing, or the desktop stack itself.
+- **bootc is not in the pacman database** (built from source). That is
+  deliberate for this prototype; a real distro can package it as a local
+  Arch package (`bootc` exists on AUR, currently 1.17.7).
+- **Image layers**: the base image has ~22 layers. For registry distribution,
+  rechunk (e.g. coreos/chunkah) or rebuild from a single `FROM scratch`
+  squash to keep registry layer limits and pull sizes sane.
+- **`bootc container lint`** still warns about missing `chcon` (Arch `coreutils`
+  has no SELinux support) and `systemctl mask systemd-firstboot`; both are
+  benign for Arch.
+
+## Repository layout
+
+```
+Containerfile             base image build
+Containerfile.sealed      sealed UKI variant (signed UKI + signed systemd-boot)
+Justfile                  build / lint / boot / upgrade / sealed test targets
+build_files/
+  relocate-pacman.sh      move pacman state to /usr/lib/sysimage
+  initramfs.sh            dracut for the single kernel
+  bootc-rootfs.sh         bootc filesystem layout mutation
+configs/
+  composefs/setup-root-conf.toml   composefs-native marker + defaults
+  bootc/install/00-arch.toml       default fs + discoverable partitions
+  bootc/kargs.d/10-rootfs-rw.toml  `rw` karg needed for UKI cmdline
+  dracut/*.conf                    enable bootc module, fix Arch paths
+  systemd/20-wired.network         DHCP on ethernet
+test/
+  Containerfile.dev       test overlay (SSH key, local registry, markers)
+  upgrade-test.sh         install -> upgrade -> rollback verification
+  sealed-test.sh          sealed build + OVMF Secure Boot verification
+docs/
+  RESEARCH.md             ecosystem notes, findings, gotchas, next steps
+secrets/                  (gitignored) Secure Boot keys
+test/tmp/, test/.keys/    (gitignored) test artifacts
+```
+
+## Credits / references
+
+- [bootc](https://github.com/bootc-dev/bootc) — boot and upgrade via container
+  images; composefs-native backend, sealed images, install config docs.
+- [bootcrew/mono](https://github.com/bootcrew/mono) (`arch/Containerfile`,
+  Apache-2.0) — the current Arch bootc reference this layout was derived from.
+- [Shandoo94/bootc-arch-base](https://github.com/Shandoo94/bootc-arch-base) —
+  earlier Arch bootc base layout (pacman state relocation, tmpfiles, dracut).
+- [bootc issue #865](https://github.com/bootc-dev/bootc/issues/865) — early
+  Arch/Debian bootc experiments and bootupd limitations.
+- AUR `bootc` PKGBUILD — reference for Arch build dependencies.
+
+Licensed under Apache-2.0 (see `LICENSE`).

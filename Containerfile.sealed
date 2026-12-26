@@ -1,0 +1,87 @@
+# syntax=docker/dockerfile:1
+#
+# Sealed variant of the Arch bootc base image.
+#
+# Produces a Unified Kernel Image (UKI) signed for Secure Boot, with the
+# composefs root digest embedded in its command line. The UKI is placed at
+# /boot/EFI/Linux/<kver>.efi and the signed systemd-boot loader replaces the
+# unsigned one in /usr/lib/systemd/boot/efi so `bootc install` copies it to
+# the ESP.
+#
+# Build (keys are read from the build context, never copied into the final
+# image; the intermediate tools stage is not tagged or pushed):
+#
+#   mkdir -p secrets
+#   # secrets/db.key and secrets/db.crt: certificate + key enrolled in the
+#   # target firmware's Secure Boot signature database (db).
+#   podman build -f Containerfile.sealed -t localhost/arch-bootc-sealed:latest .
+#
+# Boot requires the db certificate to be enrolled in firmware Secure Boot
+# (e.g. with sbctl) or Secure Boot to be disabled. The image is always
+# fs-verity verified because the root digest is pinned in the signed UKI.
+
+ARG BASE=localhost/arch-bootc:latest
+
+# 1. Tools for UKI creation and signing.
+FROM ${BASE} AS tools
+RUN pacman -Sy --noconfirm \
+    && pacman -S --noconfirm --needed systemd-ukify sbsigntools \
+    && rm -rf /usr/lib/sysimage/cache/pacman/pkg/*
+
+# 2. Sign systemd-boot with the Secure Boot db key.
+FROM tools AS sdboot-signed
+RUN --mount=type=bind,source=secrets,target=/run/secrets \
+    set -eux; \
+    mkdir -p /out; \
+    sbsign \
+        --key /run/secrets/db.key \
+        --cert /run/secrets/db.crt \
+        --output /out/systemd-bootx64.efi \
+        /usr/lib/systemd/boot/efi/systemd-bootx64.efi
+
+# 3. The exact /usr tree that will be sealed: base + signed systemd-boot.
+FROM ${BASE} AS sealed-rootfs
+COPY --from=sdboot-signed /out/systemd-bootx64.efi /usr/lib/systemd/boot/efi/systemd-bootx64.efi
+
+# 4. Copy that rootfs and split kernel/initramfs out of the copy into /kernel
+#    (outside the rootfs, so it does not affect the composefs digest).
+FROM ${BASE} AS split
+COPY --from=sealed-rootfs / /target-rootfs/
+RUN mkdir -p /kernel \
+    && bootc container split-kernel-and-rootfs --rootfs /target-rootfs --output /kernel
+
+# 5. Compute the composefs digest of the split rootfs, build and sign the UKI.
+FROM tools AS uki-build
+RUN --mount=type=bind,from=split,source=/target-rootfs,target=/target \
+    --mount=type=bind,from=split,source=/kernel,target=/kernel \
+    --mount=type=bind,source=secrets,target=/run/secrets \
+    --mount=type=tmpfs,dst=/var/tmp \
+    set -eux; \
+    kver="$(ls /kernel)"; \
+    mkdir -p /out/EFI/Linux; \
+    bootc container ukify \
+        --rootfs /target \
+        --kernel-dir "/kernel/${kver}" \
+        -- \
+        --output "/out/EFI/Linux/${kver}.efi" \
+        --signtool sbsign \
+        --secureboot-private-key /run/secrets/db.key \
+        --secureboot-certificate /run/secrets/db.crt
+
+# 6. Final image: split rootfs (no raw kernel/initramfs) + signed UKI.
+#    /boot is outside the composefs-verified tree; the UKI is authenticated by
+#    Secure Boot and pins the root digest.
+FROM scratch AS sealed
+COPY --from=split /target-rootfs/ /
+COPY --from=uki-build /out/EFI/Linux/ /boot/EFI/Linux/
+
+LABEL containers.bootc=1 \
+      org.opencontainers.image.title="Arch Linux bootc base (sealed)" \
+      org.opencontainers.image.description="Minimal Arch Linux bootc base image with signed UKI (composefs-native)" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENV container=oci
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]
+
+RUN bootc container lint --no-truncate

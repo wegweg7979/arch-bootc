@@ -1,0 +1,11 @@
+# Build/tests
+test/.keys/
+test/tmp/
+
+# Local artifacts
+*.qcow2
+*.raw
+*.img
+*.log
+output/
+secrets/

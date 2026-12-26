@@ -1,0 +1,8 @@
+# Mount the root filesystem read-write.
+#
+# bootc install adds "rw" to BLS entries automatically, but a UKI carries
+# its own kernel command line built from kargs.d; without this the root
+# partition (and therefore the state bind mounts for /etc and /var) is
+# mounted read-only and the boot fails.
+# Fedora bootc base images ship the same karg.
+kargs = ["rw"]

@@ -1,0 +1,8 @@
+# Composefs-native marker and explicit persistent defaults.
+# bootc reads this file from the initramfs (51bootc installs it there).
+
+[etc]
+mount = "bind"
+
+[var]
+mount = "bind"
