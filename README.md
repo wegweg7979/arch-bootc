@@ -119,6 +119,14 @@ does the following:
   `bootc rollback` reverts a staged deployment. `systemd-firstboot` masked.
   Machine-id is `uninitialized`, timezone UTC. Hostname is left transient
   (`archlinux`).
+- **sudo** — Arch's `sudo` package ships `/etc/sudoers` with
+  `%wheel ALL=(ALL:ALL) ALL` commented out, and the Omarchy payload's
+  `sudoers.d` entries are command-specific NOPASSWD helpers only, so the
+  image ships `configs/sudoers/10-wheel` as `/etc/sudoers.d/10-wheel`
+  (0440) — `%wheel ALL=(ALL:ALL) ALL`, which is what lets the human user run
+  `sudo bootc upgrade`. `sudo` and `polkit` are explicit in the base package
+  list. `bootc-skel-populate.sh` also adds each human user to `wheel` if the
+  installer dropped the membership (own `<user>.wheel.done` marker).
 - **install config** — `/usr/lib/bootc/install/00-arch.toml` sets default
   `ext4` root and discoverable partitions.
 
@@ -240,6 +248,7 @@ configs/
   bootc/kargs.d/10-rootfs-rw.toml  `rw` karg needed for UKI cmdline
   dracut/*.conf                    enable bootc module, fix Arch paths
   systemd/20-wired.network         DHCP on ethernet
+  sudoers/10-wheel                 %wheel ALL=(ALL:ALL) ALL (Arch ships it commented out)
 test/
   Containerfile.dev       test overlay (SSH key, local registry, markers)
   upgrade-test.sh         install -> upgrade -> rollback verification

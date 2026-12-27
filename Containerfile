@@ -69,9 +69,11 @@ RUN pacman -S --noconfirm --needed \
         openssh \
         ostree \
         podman \
+        polkit \
         sbctl \
         shadow \
         skopeo \
+        sudo \
         xfsprogs \
     && rm -rf /usr/lib/sysimage/cache/pacman/pkg/*
 
@@ -102,6 +104,12 @@ COPY configs/bootc/install/00-arch.toml /usr/lib/bootc/install/00-arch.toml
 # --chmod guarantees the executable bit independent of the build context.
 COPY --chmod=0755 build_files/bootc-skel-populate.sh /usr/lib/bootc/bootc-skel-populate.sh
 COPY configs/systemd/bootc-skel-populate.service /usr/lib/systemd/system/bootc-skel-populate.service
+
+# %wheel may run any command: Arch's sudo ships that line commented out in
+# /etc/sudoers and the Omarchy sudoers.d entries are NOPASSWD helpers only,
+# so without this a wheel user cannot sudo anything else -- not `bootc
+# upgrade`. 0440 root:root.
+COPY --chmod=0440 configs/sudoers/10-wheel /etc/sudoers.d/10-wheel
 
 # Kernel arguments consumed by `bootc container ukify` (and BLS installs).
 COPY configs/bootc/kargs.d/10-rootfs-rw.toml /usr/lib/bootc/kargs.d/10-rootfs-rw.toml

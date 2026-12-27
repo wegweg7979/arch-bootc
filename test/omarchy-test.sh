@@ -154,12 +154,31 @@ check "testuser .bashrc owner" "testuser" "$owner"
 ssh_vm 'test -f /var/lib/bootc-skel-populate/testuser.done' \
     || fail "marker /var/lib/bootc-skel-populate/testuser.done missing"
 echo "OK: marker /var/lib/bootc-skel-populate/testuser.done written"
+
+log "Checking wheel sudo rule and membership repair"
+ssh_vm 'test -f /etc/sudoers.d/10-wheel' \
+    || fail "/etc/sudoers.d/10-wheel missing from image"
+ssh_vm 'visudo -cf /etc/sudoers.d/10-wheel >/dev/null' \
+    || fail "/etc/sudoers.d/10-wheel fails visudo -c"
+groups="$(ssh_vm 'id -nG testuser')" || fail "id -nG testuser failed"
+case " ${groups} " in
+    *" wheel "*) echo "OK: bootc-skel-populate added testuser to wheel" ;;
+    *) fail "testuser not in wheel after bootc-skel-populate: ${groups}" ;;
+esac
+ssh_vm 'test -f /var/lib/bootc-skel-populate/testuser.wheel.done' \
+    || fail "marker /var/lib/bootc-skel-populate/testuser.wheel.done missing"
+sudo_rules="$(ssh_vm 'sudo -l -U testuser 2>&1')" || true
+case "$sudo_rules" in
+    *"(ALL : ALL) ALL"*) echo "OK: sudo -l -U testuser grants ALL (wheel rule active)" ;;
+    *) fail "sudo -l -U testuser does not grant ALL: ${sudo_rules}" ;;
+esac
+
 ssh_vm '/usr/lib/bootc/bootc-skel-populate.sh' \
     || fail "bootc-skel-populate.sh failed on idempotent rerun"
 ssh_vm 'test -f /home/testuser/.bashrc' \
     || fail "/home/testuser/.bashrc missing after idempotent rerun"
 echo "OK: skel population is idempotent (second run ok)"
-ssh_vm 'userdel testuser; rm -rf /home/testuser /var/lib/bootc-skel-populate/testuser.done' || true
+ssh_vm 'userdel testuser; rm -rf /home/testuser /var/lib/bootc-skel-populate/testuser.done /var/lib/bootc-skel-populate/testuser.wheel.done' || true
 
 log "Checking first-boot hardware queue is armed"
 # The queue file is consumed by omarchy-provision-hardware on first boot, so

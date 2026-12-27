@@ -1,0 +1,7 @@
+# Members of wheel may run any command.
+#
+# Arch's sudo package ships this line commented out in /etc/sudoers, and the
+# Omarchy payload's own /etc/sudoers.d/* entries only grant specific NOPASSWD
+# helpers. Without this file a wheel user (the human account) can sudo nothing
+# else -- not even `bootc upgrade`. Installed with COPY --chmod=0440.
+%wheel ALL=(ALL:ALL) ALL

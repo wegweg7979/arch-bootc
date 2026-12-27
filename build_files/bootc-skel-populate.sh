@@ -10,6 +10,11 @@
 # is marked done) and repairs such homes image-side.
 #
 # Per human user (UID >= 1000, login shell, home from /etc/passwd):
+#   * wheel membership repair, with its own <user>.wheel.done marker so it
+#     still runs for a home that is already marked done: the same Anaconda
+#     `useradd -R` call can leave the human user out of wheel, and the image's
+#     %wheel sudo rule (configs/sudoers/10-wheel) is useless without it --
+#     `sudo bootc upgrade` would be refused;
 #   * skip if /var/lib/bootc-skel-populate/<user>.done exists (already
 #     populated, or a home that was already populated when this unit
 #     first ran - established installs are never revisited);
@@ -63,6 +68,21 @@ while IFS=: read -r username _ uid gid _ home shell || [[ -n "${username:-}" ]];
     case "$shell" in
         */nologin|*/false|nologin|false) continue ;;
     esac
+
+    # Wheel membership repair, with its own marker so it still runs for a
+    # home already marked done. The image's %wheel sudo rule needs the
+    # membership; without it `sudo bootc upgrade` is refused.
+    if [[ ! -e "$STATE_DIR/$username.wheel.done" ]]; then
+        if [[ " $(id -nG "$username") " == *" wheel "* ]]; then
+            install -m 0644 /dev/null "$STATE_DIR/$username.wheel.done" || status=1
+        elif usermod -aG wheel "$username"; then
+            printf 'bootc-skel-populate: added %s to wheel\n' "$username"
+            install -m 0644 /dev/null "$STATE_DIR/$username.wheel.done" || status=1
+        else
+            printf 'bootc-skel-populate: failed to add %s to wheel\n' "$username" >&2
+            status=1
+        fi
+    fi
 
     # Fast path on every boot after the first success.
     if [[ -e "$STATE_DIR/$username.done" ]]; then
