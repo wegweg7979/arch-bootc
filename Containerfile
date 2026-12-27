@@ -91,6 +91,13 @@ COPY configs/ostree/prepare-root.conf /usr/lib/ostree/prepare-root.conf
 # Install defaults: ext4 root + discoverable partitions.
 COPY configs/bootc/install/00-arch.toml /usr/lib/bootc/install/00-arch.toml
 
+# First-boot /etc/skel population (see configs/systemd/bootc-skel-populate.service):
+# Anaconda creates the human user before the deployment exists at the
+# sysroot, so its home (made with no /etc/skel visible) stays empty.
+# --chmod guarantees the executable bit independent of the build context.
+COPY --chmod=0755 build_files/bootc-skel-populate.sh /usr/lib/bootc/bootc-skel-populate.sh
+COPY configs/systemd/bootc-skel-populate.service /usr/lib/systemd/system/bootc-skel-populate.service
+
 # Kernel arguments consumed by `bootc container ukify` (and BLS installs).
 COPY configs/bootc/kargs.d/10-rootfs-rw.toml /usr/lib/bootc/kargs.d/10-rootfs-rw.toml
 
@@ -102,7 +109,7 @@ COPY configs/dracut/10-arch-bootc.conf /usr/lib/dracut/dracut.conf.d/10-arch-boo
 COPY configs/dracut/20-systemd-dirs.conf /usr/lib/dracut/dracut.conf.d/20-systemd-dirs.conf
 
 RUN systemctl enable systemd-networkd.service systemd-resolved.service \
-        systemd-timesyncd.service sshd.service \
+        systemd-timesyncd.service sshd.service bootc-skel-populate.service \
     && systemctl mask systemd-firstboot.service
 
 # Deterministic defaults; systemd will generate a real machine-id on first boot.

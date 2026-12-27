@@ -3,8 +3,9 @@
 # Smoke test for the Omarchy variant:
 #   boot localhost/arch-bootc-omarchy:latest ephemerally via bcvk, wait for
 #   SSH, then assert the Omarchy payload, greetd splash login, the
-#   bootupd GRUB payload (Anaconda --bootloader=grub path) and the
-#   first-boot hardware queue are present inside the VM.
+#   bootupd GRUB payload (Anaconda --bootloader=grub path), the
+#   bootc-skel-populate first-boot unit/script, and the first-boot
+#   hardware queue are present inside the VM.
 #
 # bcvk runs the VM with no display (-display none): greetd's splash greeter
 # cannot open DRM in the VM, so this asserts binaries, packages, config and
@@ -128,6 +129,37 @@ echo "OK: initramfs carries ostree-prepare-root.service"
 ssh_vm 'kver=$(ls /usr/lib/modules | sort -V | tail -n1); lsinitrd /usr/lib/modules/$kver/initramfs.img | grep -q usr/lib/ostree/ostree-prepare-root' \
     || fail "initramfs lacks usr/lib/ostree/ostree-prepare-root binary (50ostree dracut module not included)"
 echo "OK: initramfs carries usr/lib/ostree/ostree-prepare-root binary"
+
+log "Checking bootc-skel-populate unit and script"
+state="$(ssh_vm 'systemctl is-enabled bootc-skel-populate.service')" \
+    || fail "systemctl is-enabled bootc-skel-populate.service failed"
+check "bootc-skel-populate.service" "enabled" "$state"
+ssh_vm 'test -x /usr/lib/bootc/bootc-skel-populate.sh' \
+    || fail "/usr/lib/bootc/bootc-skel-populate.sh missing or not executable"
+echo "OK: /usr/lib/bootc/bootc-skel-populate.sh exists and is executable"
+
+log "Checking skel population for an Anaconda-style empty home"
+# The ephemeral VM has no human user (none baked in by design), so the
+# unit is a no-op there. Simulate Anaconda's wart: a user whose home
+# was created before any deployment (hence any /etc/skel) existed.
+ssh_vm 'useradd -M -d /home/testuser testuser && mkdir -p /home/testuser' \
+    || fail "failed to create testuser with empty home"
+ssh_vm '/usr/lib/bootc/bootc-skel-populate.sh' \
+    || fail "bootc-skel-populate.sh failed on empty home"
+ssh_vm 'test -f /home/testuser/.bashrc' \
+    || fail "/home/testuser/.bashrc missing after skel population"
+owner="$(ssh_vm 'stat -c %U /home/testuser/.bashrc')" \
+    || fail "stat /home/testuser/.bashrc failed"
+check "testuser .bashrc owner" "testuser" "$owner"
+ssh_vm 'test -f /var/lib/bootc-skel-populate/testuser.done' \
+    || fail "marker /var/lib/bootc-skel-populate/testuser.done missing"
+echo "OK: marker /var/lib/bootc-skel-populate/testuser.done written"
+ssh_vm '/usr/lib/bootc/bootc-skel-populate.sh' \
+    || fail "bootc-skel-populate.sh failed on idempotent rerun"
+ssh_vm 'test -f /home/testuser/.bashrc' \
+    || fail "/home/testuser/.bashrc missing after idempotent rerun"
+echo "OK: skel population is idempotent (second run ok)"
+ssh_vm 'userdel testuser; rm -rf /home/testuser /var/lib/bootc-skel-populate/testuser.done' || true
 
 log "Checking first-boot hardware queue is armed"
 # The queue file is consumed by omarchy-provision-hardware on first boot, so

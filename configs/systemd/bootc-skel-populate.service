@@ -1,0 +1,12 @@
+[Unit]
+Description=Populate home directories from /etc/skel (bootc first-boot repair)
+After=local-fs.target systemd-sysusers.service
+ConditionPathExists=/usr/lib/bootc/bootc-skel-populate.sh
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/bootc/bootc-skel-populate.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
