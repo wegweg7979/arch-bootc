@@ -16,6 +16,15 @@
 # the weekly Monday cron and workflow_dispatch publish :latest plus a dated
 # immutable tag. Every run is a clean build -- the runner is ephemeral, so
 # there is no layer cache to bust (hence no `fresh` input).
+#
+# ONE-TIME SETUP: the GHCR package arch-bootc-omarchy was first created by a
+# local PAT push, so it is a user-namespace package NOT linked to this repo.
+# GITHUB_TOKEN (packages: write) is refused at the first blob upload with
+# "denied: permission_denied: write_package" until the package's settings
+# grant this repository access under "Manage Actions access" (there is no REST
+# API for user-namespace packages; it is a settings click). Pick the Admin
+# role: Write is enough for the push, Admin is also needed for the retention
+# prune to delete old versions.
 name: Build Arch Omarchy image
 
 on:
@@ -82,21 +91,26 @@ jobs:
           echo "IMAGE_NAME=${image_name,,}" >> "${GITHUB_ENV}"
           echo "IMAGE_REGISTRY=${IMAGE_REGISTRY,,}" >> "${GITHUB_ENV}"
 
-      # Publish-only steps: login on anything except a PR, from the default
-      # branch only. PR runs build without credentials and push nothing.
+      # Publish-only: login on anything except a PR, from the default branch
+      # only. PR runs build without credentials and push nothing.
+      #
+      # Explicit rootful podman login into root's own authfile rather than
+      # docker/login-action: that action writes the runner user's
+      # ~/.docker/config.json and rootful podman only finds it through a
+      # sudo -E env fallback. This writes /run/containers/0/auth.json, which
+      # the push passes explicitly with --authfile.
       - name: Login to GitHub Container Registry
         if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sudo install -d -m 700 /run/containers/0
+          printf '%s' "${GHCR_TOKEN}" | sudo podman login --authfile /run/containers/0/auth.json -u "${{ github.actor }}" --password-stdin ghcr.io
 
-      # Rootful podman via sudo -E, like hurunagus-hyprland: -E keeps the
-      # registry login (HOME / REGISTRY_AUTH_FILE / XDG_RUNTIME_DIR) that
-      # docker/login-action just set -- a plain sudo drops it and the push
-      # fails 403 on the bearer token. Justfile is the single source of truth:
-      # build-omarchy depends on build (base image first, bootc from source).
+      # Rootful podman, like hurunagus-hyprland. Justfile is the single source
+      # of truth: build-omarchy depends on build (base image first, bootc from
+      # source).
       - name: Build image
         run: sudo -E "$(command -v just)" build-omarchy
 
@@ -118,8 +132,11 @@ jobs:
         id: push-image
         run: |
           set -euo pipefail
-          for tag in latest "${IMMUTABLE_TAG}"; do
-            sudo -E podman push --digestfile=/tmp/digestfile "${IMAGE_NAME}:${tag}" \
+          # Dated tag first: a mid-loop failure must never leave :latest (what
+          # every box follows) moved without its immutable tag behind it.
+          for tag in "${IMMUTABLE_TAG}" latest; do
+            sudo podman push --authfile /run/containers/0/auth.json \
+              --digestfile=/tmp/digestfile "${IMAGE_NAME}:${tag}" \
               "${IMAGE_REGISTRY}/${IMAGE_NAME}:${tag}"
           done
           digest=$(< /tmp/digestfile)

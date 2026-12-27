@@ -40,6 +40,11 @@ RUN --mount=type=tmpfs,dst=/tmp --mount=type=tmpfs,dst=/root \
 # ---------------------------------------------------------------------------
 FROM ${ARCH_IMAGE} AS system
 
+# Link the GHCR package to this repository (source label -> repo sidebar,
+# inherit-access eligible). The publish workflow's GITHUB_TOKEN still needs
+# the package's "Manage Actions access" grant -- see the workflow header.
+LABEL org.opencontainers.image.source="https://github.com/wegweg7979/arch-bootc"
+
 # Move pacman's database / cache / log from /var to /usr/lib/sysimage.
 # /var is machine-local state and must not own the OS package database.
 COPY build_files/relocate-pacman.sh /build_files/relocate-pacman.sh

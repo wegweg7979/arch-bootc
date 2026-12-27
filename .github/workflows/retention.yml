@@ -10,11 +10,11 @@
 # Runs an hour after the weekly build so it prunes right after a new version
 # lands, plus manual dispatch.
 #
-# NOTE: the package was first created by a local PAT push, so it must be
-# linked to this repository for GITHUB_TOKEN to delete versions (package
-# settings -> "Manage Actions access" / Connect repository). Until then this
-# 403s with "package not linked to repository" even with packages: write; the
-# alternate is a PAT in a secret, but linking is the fix.
+# NOTE: the package was first created by a local PAT push, so GITHUB_TOKEN can
+# neither write nor delete versions until package settings -> "Manage Actions
+# access" grants repository wegweg7979/arch-bootc the Admin role (Write is
+# enough for the publish push; deleting versions needs Admin). There is no
+# REST API for user-namespace packages -- it is a settings click.
 name: Prune old image versions
 
 on:

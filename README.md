@@ -439,3 +439,11 @@ it to `ghcr.io/wegweg7979/arch-bootc-omarchy:latest` (run
 `read:packages`). The GHCR package must be set **PUBLIC** for anonymous
 pulls: the [hurunagus-installer](https://github.com/wegweg7979/hurunagus-installer)
 CI gate (`variants.conf`) pulls it anonymously.
+
+One-time GHCR setup: the package was created by the local PAT push above, so
+it is a user-namespace package not linked to this repository, and
+`GITHUB_TOKEN` in Actions is refused with `denied: permission_denied:
+write_package` until it is granted access — package settings → **Manage
+Actions access** → *Add repository* → `wegweg7979/arch-bootc`, role
+**Admin** (Write suffices for the publish push; Admin also lets
+`retention.yml` delete old versions).
