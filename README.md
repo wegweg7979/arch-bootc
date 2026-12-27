@@ -111,10 +111,14 @@ does the following:
   directories at boot.
 - **services** — `systemd-networkd` (DHCP on all ethernet), `systemd-resolved`,
   `systemd-timesyncd`, `sshd` enabled; `bootc-fetch-apply-updates.timer`
-  enabled so boxes auto-stage new `:latest` builds (bootc patches timer:
-  hourly after boot, then every 8h with a 2h random delay; `bootc rollback` is
-  the escape hatch); `systemd-firstboot` masked. Machine-id is `uninitialized`,
-  timezone UTC. Hostname is left transient (`archlinux`).
+  enabled so boxes stage new `:latest` deployments on their own (bootc's timer:
+  1h after boot, then every 8h with a 2h random delay), with a drop-in that
+  overrides the unit's `bootc upgrade --apply` (which reboots as soon as an
+  update lands) to plain `bootc upgrade --quiet` — updates stage and become
+  active on the next reboot or shutdown, never an unscheduled reboot;
+  `bootc rollback` reverts a staged deployment. `systemd-firstboot` masked.
+  Machine-id is `uninitialized`, timezone UTC. Hostname is left transient
+  (`archlinux`).
 - **install config** — `/usr/lib/bootc/install/00-arch.toml` sets default
   `ext4` root and discoverable partitions.
 
@@ -223,6 +227,7 @@ Containerfile.sealed      sealed UKI variant (signed UKI + signed systemd-boot)
 Justfile                  build / lint / boot / upgrade / sealed test targets
 .github/workflows/
   build-omarchy.yml       GHCR publish: PR build+lint, push/schedule/dispatch publish
+  retention.yml           weekly prune of old GHCR versions (keeps latest + 5)
   lint.yml                ShellCheck (warning+) over build/test scripts
 build_files/
   relocate-pacman.sh      move pacman state to /usr/lib/sysimage
@@ -415,9 +420,15 @@ runners lack — `bootc container lint` is the gate).
 `.github/workflows/lint.yml` runs ShellCheck (warning+) over the shell scripts
 on PRs and pushes.
 
-The base image enables `bootc-fetch-apply-updates.timer`, so an installed box
-stages a new `:latest` hourly after boot and then every 8h (2h random delay)
-and boots into it; `bootc rollback` reverts a bad week. GitHub disables
+The base image enables `bootc-fetch-apply-updates.timer` (with the
+`10-stage-only.conf` drop-in so the unit runs `bootc upgrade --quiet` — stage
+only, never a mid-session reboot), so an installed box checks every 8h (2h
+random delay; 1h after boot) and stages a new `:latest` deployment, which
+becomes active on the next reboot or shutdown; `bootc rollback` reverts a bad
+week. Boxes installed before the timer was enabled need one manual
+`bootc upgrade` to pick it up. `.github/workflows/retention.yml` runs after the
+weekly build and keeps the newest 6 GHCR versions (current + five weeks of
+dated tags), never deleting the version tagged `latest`. GitHub disables
 scheduled workflows after 60 days without repository activity — if the repo
 goes quiet for two months, re-enable the workflow or dispatch it once.
 

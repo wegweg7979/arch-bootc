@@ -113,6 +113,14 @@ RUN systemctl enable systemd-networkd.service systemd-resolved.service \
         bootc-fetch-apply-updates.timer \
     && systemctl mask systemd-firstboot.service
 
+# The timer stages new deployments, never reboots: upstream's service runs
+# `bootc upgrade --apply --quiet` and --apply reboots as soon as an update is
+# staged. The drop-in replaces that with the plain staging command; the queued
+# deployment becomes active on the next reboot/shutdown. Image-owned path
+# (/usr, not /etc) so it travels with the image.
+COPY configs/systemd/bootc-fetch-apply-updates.service.d/10-stage-only.conf \
+    /usr/lib/systemd/system/bootc-fetch-apply-updates.service.d/10-stage-only.conf
+
 # Deterministic defaults; systemd will generate a real machine-id on first boot.
 RUN echo "uninitialized" > /etc/machine-id \
     && ln -sf /usr/share/zoneinfo/UTC /etc/localtime
