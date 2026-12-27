@@ -16,10 +16,60 @@
 # omarchy-boot-secure ships in the package list but its setup is not run here.
 
 ARG BASE=localhost/arch-bootc:latest
+ARG ARCH_IMAGE=docker.io/archlinux:latest
+ARG BOOTUPD_VERSION=v0.4.1
+# bootupd pin: the v0.4.1 tag itself is commit
+# 96d753ac4bb7da717671e98f9e717aed69b7e874 (2026-12-04); we build the
+# post-tag main commit below (2026-12-21, version 0.4.1 in Cargo.toml),
+# which is the tree the /usr/lib/efi payload layout and the guards in
+# this file were verified against. Fetching by full SHA (not --branch)
+# keeps the pin exact - git clone --branch cannot take a commit SHA.
+ARG BOOTUPD_COMMIT=de4244616eda9744d3ea6d27863a61ac73ad3f7a
+
+# ---------------------------------------------------------------------------
+# Stage: build bootupd from source
+#
+# Arch has no bootupd package (checked: core/extra/omarchy), and Anaconda's
+# forced `bootc install ... --bootloader=grub` path needs a bootupd payload
+# in the image. Same pattern as the base image's bootc-from-source stage:
+# pinned upstream source, build in an Arch container, install into /out and
+# COPY --from into the system stage. Build needs network (git clone plus
+# cargo fetching crates.io), like the base bootc build. Arch rust
+# (1.101.0 at probe time) satisfies bootupd's rust-version 1.90.0, and
+# upstream Makefile install-all with PACKAGESYSTEM=pacman installs the
+# pacman query-file-owner script. NOTE: `make install-all` does not build
+# first - run plain `make` (release) before it.
+# ---------------------------------------------------------------------------
+FROM ${ARCH_IMAGE} AS bootupd-build
+
+ARG BOOTUPD_VERSION
+ARG BOOTUPD_COMMIT
+
+RUN pacman -Syu --noconfirm --needed \
+        make git rust pkgconf openssl systemd-libs
+
+RUN --mount=type=tmpfs,dst=/tmp --mount=type=tmpfs,dst=/root \
+    set -eux; \
+    git clone --depth 1 https://github.com/coreos/bootupd.git /tmp/bootupd; \
+    git -C /tmp/bootupd fetch --depth 1 origin "${BOOTUPD_COMMIT}"; \
+    git -C /tmp/bootupd checkout --quiet FETCH_HEAD; \
+    test "$(git -C /tmp/bootupd rev-parse HEAD)" = "${BOOTUPD_COMMIT}"; \
+    grep -q "^version = \"${BOOTUPD_VERSION#v}\"" /tmp/bootupd/Cargo.toml; \
+    make -C /tmp/bootupd; \
+    make -C /tmp/bootupd install-all PACKAGESYSTEM=pacman PREFIX=/usr DESTDIR=/out
 
 FROM ${BASE}
 
 SHELL ["/bin/bash", "-c"]
+
+# bootupd binaries, grub2-static configs, the pacman query-file-owner
+# script and systemd units from the build stage above (/usr/libexec/bootupd,
+# /usr/bin/bootupctl -> ../libexec/bootupd). New paths with no package
+# owner, so placing this before the package installs cannot conflict; the
+# GRUB/shim payload built from them is staged and metadata-checked in the
+# final RUN before LABEL (the Anaconda --bootloader=grub path needs both
+# the binary probe and /usr/lib/bootupd/updates in the image).
+COPY --from=bootupd-build /out/ /
 
 # Vendored Omarchy pacman channel config (configs/omarchy/, from the omedora
 # tree's default/pacman/), the master signing key, and the package list.
@@ -80,6 +130,15 @@ RUN set -euxo pipefail; \
 
 # Full package list (181 upstream base names + omarchy + omarchy-settings;
 # omarchy-keyring handled by the bootstrap above, not this -S list).
+# grub, shim and efibootmgr are added explicitly here (the upstream list
+# is not edited - it has no grub because Omarchy boots Limine): the
+# bootupd payload staged at the end is built from the real Arch GRUB EFI
+# modules, bootupd requires exactly one shim binary in the payload
+# (Arch extra `shim` ships the unsigned /usr/share/shim/shimx64.efi), and
+# bootupd's firmware update path runs efibootmgr. None conflict with the
+# Limine entries in the list (verified: no Conflicts declared by grub,
+# shim, efibootmgr or Arch limine, and their file paths are disjoint -
+# grub*/shim's /usr/share/shim vs limine-entry-tool's /usr/bin/limine-*).
 # Expect a long install (~1000 packages, google-chrome/libreoffice-fresh/...).
 # google-chrome and superwhisper-bin ship /opt/... and own the /opt directory,
 # which conflicts with the base image's /opt symlink into /var ("exists in
@@ -89,7 +148,7 @@ RUN set -euxo pipefail; \
     if [ -L /opt ]; then rm /opt; install -d -m 0755 /opt; fi; \
     mapfile -t pkgs < <(grep -vE '^[[:space:]]*(#|$)' /tmp/omarchy-build/omarchy-packages.txt); \
     printf 'Installing %s packages from the Omarchy list\n' "${#pkgs[@]}"; \
-    pacman -Syu --noconfirm --needed "${pkgs[@]}"; \
+    pacman -Syu --noconfirm --needed "${pkgs[@]}" grub shim efibootmgr; \
     rm -rf /usr/lib/sysimage/cache/pacman/pkg/*; \
     rm -rf /tmp/omarchy-build; \
     find /run /tmp /var -mindepth 1 -maxdepth 1 ! -name secrets ! -name .containerenv -exec rm -rf {} +
@@ -248,6 +307,72 @@ RUN set -euxo pipefail; \
     find /run /tmp -mindepth 1 -maxdepth 1 ! -name secrets ! -name .containerenv -exec rm -rf {} +; \
     find /var -mindepth 1 -maxdepth 1 ! -name lib -exec rm -rf {} +; \
     find /var/lib -mindepth 1 -maxdepth 1 ! -name omarchy -exec rm -rf {} +
+
+# bootupd GRUB payload for the Anaconda install path, all fail-loud.
+# Anaconda hardcodes `bootc install to-filesystem --bootloader=grub` (its
+# kickstart --bootloader option is parsed but never plumbed to the bootc
+# invocation upstream), and bootc then requires a bootupd payload in the
+# image. bootc/systemd-boot (bcvk to-disk) is untouched by this.
+# Fedora /usr/lib/efi layout: /usr/lib/efi/<component>/<evr>/EFI/<vendor>/,
+# where the component names are bootupd's own (grub2, shim - not the Arch
+# package names) and the versions come from pacman -Q at build time.
+# <vendor> is `archlinux`: bootupd derives the vendor from the shim's
+# parent directory (get_efi_vendor) and uses it for ESP EFI/<vendor> and
+# the firmware boot entry (\EFI\<vendor>\shimx64.efi), so grub and shim
+# must share it; a plain lowercase name like Fedora's `fedora`.
+# The shim is the real (unsigned) Arch extra/shim binary, not a stand-in:
+# at the pinned commit, install's check_payload requires exactly one
+# shimx64.efi in the payload and list-bootloaders reports no bootloader
+# without it (both probed). Unsigned means Secure Boot installs still
+# need the sealed variant / enrolled keys; with Secure Boot off, shim
+# chains to grubx64.efi as on Fedora.
+# grubx64.efi is built with grub-mkimage -p /EFI/archlinux (the Fedora
+# grub2-mkimage pattern): grub-mkstandalone has no ESP prefix option and
+# defaults to (memdisk)/boot/grub (probed). The module set covers
+# bootupd's static configs (blsuki provides `blscfg` in GRUB 2.16,
+# efifwsetup provides `fwsetup`, password_pbkdf2, loadenv), BLS kernel
+# loading (linux/initrd - 2.16 has no linuxefi module), GPT/MBR, the
+# filesystems a /boot can live on, md/LVM, and initrd decompressors.
+# No grub.cfg is staged in the payload: bootupd install copies the
+# payload to the ESP and then overwrites EFI/<vendor>/grub.cfg with
+# grub-static-efi.cfg from /usr/lib/bootupd/grub2-static.
+# generate-update-metadata in /usr/lib/efi mode reads only directory
+# names (probed with the query-file-owner script removed), so the
+# metadata versions are exactly the staged directory versions. It also
+# writes no BIOS.json here: there is no /usr/sbin/grub2-install (Arch
+# name is grub-install) and the UEFI path is the EFI component only.
+# The grub2-editenv symlink covers bootupd's Fedora-named
+# /usr/bin/grub2-editenv lookup (write_grubenv) when bootupd runs inside
+# this image; the Anaconda installer has grub2-editenv itself.
+RUN set -euxo pipefail; \
+    vendor=archlinux; \
+    grub_evr=$(pacman -Q grub | awk '{print $2}'); \
+    shim_evr=$(pacman -Q shim | awk '{print $2}'); \
+    grubdir=/usr/lib/efi/grub2/${grub_evr}/EFI/${vendor}; \
+    shimdir=/usr/lib/efi/shim/${shim_evr}/EFI/${vendor}; \
+    install -d -m 0755 "${grubdir}" "${shimdir}"; \
+    grub-mkimage -O x86_64-efi -p "/EFI/${vendor}" -C xz \
+        -o "${grubdir}/grubx64.efi" \
+        part_gpt part_msdos fat ext2 btrfs xfs \
+        lvm mdraid1x raid5rec raid6rec \
+        blsuki bli linux \
+        normal configfile \
+        search search_fs_uuid search_fs_file search_label \
+        loadenv gzio xzio lzopio zstd \
+        efifwsetup password_pbkdf2 \
+        efi_gop gfxterm all_video font date datetime serial; \
+    install -m 0644 /usr/share/shim/shimx64.efi "${shimdir}/shimx64.efi"; \
+    ln -sfn /usr/bin/grub-editenv /usr/bin/grub2-editenv; \
+    bootupctl backend generate-update-metadata /; \
+    test -x /usr/bin/bootupctl; \
+    bootupctl --version; \
+    test -s /usr/lib/bootupd/updates/EFI.json; \
+    cat /usr/lib/bootupd/updates/EFI.json; \
+    grep -q "grub2 ${grub_evr}" /usr/lib/bootupd/updates/EFI.json; \
+    grep -q "shim ${shim_evr}" /usr/lib/bootupd/updates/EFI.json; \
+    test -f "${grubdir}/grubx64.efi"; \
+    test -f "${shimdir}/shimx64.efi"; \
+    bootupctl backend list-bootloaders --src-root / | grep -qx grub
 
 LABEL containers.bootc=1 \
       org.opencontainers.image.title="Arch Linux bootc Omarchy" \

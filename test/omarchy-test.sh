@@ -2,7 +2,8 @@
 #
 # Smoke test for the Omarchy variant:
 #   boot localhost/arch-bootc-omarchy:latest ephemerally via bcvk, wait for
-#   SSH, then assert the Omarchy payload, greetd splash login and the
+#   SSH, then assert the Omarchy payload, greetd splash login, the
+#   bootupd GRUB payload (Anaconda --bootloader=grub path) and the
 #   first-boot hardware queue are present inside the VM.
 #
 # bcvk runs the VM with no display (-display none): greetd's splash greeter
@@ -100,6 +101,19 @@ for unit in greetd seatd; do
     state="$(ssh_vm "systemctl is-enabled ${unit}")" || fail "systemctl is-enabled ${unit} failed"
     check "${unit}" "enabled" "$state"
 done
+
+log "Checking bootupd GRUB payload (Anaconda --bootloader=grub path)"
+bootupctl_bin="$(ssh_vm 'command -v bootupctl')" || fail "command -v bootupctl failed (binary missing)"
+echo "OK: bootupctl at ${bootupctl_bin}"
+efi_json="$(ssh_vm 'cat /usr/lib/bootupd/updates/EFI.json')" \
+    || fail "cannot read /usr/lib/bootupd/updates/EFI.json (bootupd payload missing)"
+case "$efi_json" in
+    *grub2*) echo "OK: EFI.json names the grub2 component: ${efi_json}" ;;
+    *) fail "EFI.json does not contain grub2: ${efi_json}" ;;
+esac
+bootloader_pkgs="$(ssh_vm 'pacman -Q grub shim efibootmgr')" \
+    || fail "pacman -Q grub shim efibootmgr failed (a bootupd payload package is missing)"
+echo "$bootloader_pkgs"
 
 log "Checking first-boot hardware queue is armed"
 # The queue file is consumed by omarchy-provision-hardware on first boot, so

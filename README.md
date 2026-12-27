@@ -350,6 +350,22 @@ booting the image under bcvk):
   failing every boot; initramfs-level hardware changes belong in a bootc
   image build, not a runtime rebuild.
 
+### Bootloader (bootupd)
+
+Anaconda always passes `--bootloader=grub` to `bootc install` (its kickstart
+`--bootloader` option is parsed but never plumbed upstream), so this image
+ships bootupd built from source (pinned commit `de4244616eda9744d3ea6d27863a61ac73ad3f7a`,
+post-`v0.4.1` main; Arch has no bootupd package) plus a GRUB/shim payload
+staged in the Fedora `/usr/lib/efi/<component>/<evr>/EFI/archlinux/` layout,
+with `EFI.json` generated at build (`bootupctl backend generate-update-metadata`).
+The shim is Arch extra's unsigned `shim` package — bootupd refuses to install
+without exactly one `shimx64.efi` — so Secure Boot installs still need the
+sealed variant or enrolled keys; Anaconda installs boot the unsigned
+shim→GRUB chain. The `bcvk to-disk` path is unchanged (systemd-boot); only
+the Anaconda path boots GRUB. Proper fix is upstream (Anaconda should honor
+kickstart `--bootloader`; see [bootc#1778](https://github.com/bootc-dev/bootc/issues/1778)) —
+if that lands, this image could drop bootupd.
+
 ### Publishing
 
 `just publish-omarchy` tags `localhost/arch-bootc-omarchy:latest` and pushes
