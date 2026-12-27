@@ -110,8 +110,11 @@ does the following:
   images). `/usr/lib/tmpfiles.d/bootc-base-dirs.conf` creates the `/var`
   directories at boot.
 - **services** — `systemd-networkd` (DHCP on all ethernet), `systemd-resolved`,
-  `systemd-timesyncd`, `sshd` enabled; `systemd-firstboot` masked. Machine-id
-  is `uninitialized`, timezone UTC. Hostname is left transient (`archlinux`).
+  `systemd-timesyncd`, `sshd` enabled; `bootc-fetch-apply-updates.timer`
+  enabled so boxes auto-stage new `:latest` builds (bootc patches timer:
+  hourly after boot, then every 8h with a 2h random delay; `bootc rollback` is
+  the escape hatch); `systemd-firstboot` masked. Machine-id is `uninitialized`,
+  timezone UTC. Hostname is left transient (`archlinux`).
 - **install config** — `/usr/lib/bootc/install/00-arch.toml` sets default
   `ext4` root and discoverable partitions.
 
@@ -218,6 +221,9 @@ Notes and caveats for the full hurunagus/Omarchy port:
 Containerfile             base image build
 Containerfile.sealed      sealed UKI variant (signed UKI + signed systemd-boot)
 Justfile                  build / lint / boot / upgrade / sealed test targets
+.github/workflows/
+  build-omarchy.yml       GHCR publish: PR build+lint, push/schedule/dispatch publish
+  lint.yml                ShellCheck (warning+) over build/test scripts
 build_files/
   relocate-pacman.sh      move pacman state to /usr/lib/sysimage
   initramfs.sh            dracut for the single kernel
@@ -393,19 +399,30 @@ on later boots.
 
 ### Publishing
 
-`.github/workflows/build-omarchy.yml` rebuilds the Omarchy variant on GitHub
-Actions every Monday 04:23 UTC (and on manual `workflow_dispatch`): it builds
-the base then `Containerfile.omarchy` from a fresh `archlinux:latest` with no
-layer cache, runs `bootc container lint`, and pushes
+`.github/workflows/build-omarchy.yml` follows the Fedora image's workflow
+(`hurunagus-hyprland/.github/workflows/build.yml`): pull requests build and
+lint without publishing, pushes to main plus a weekly Monday 04:23 UTC cron
+publish, and `workflow_dispatch` rebuilds on demand. It runs
+`just check` → `sudo -E just build-omarchy` → `sudo -E just lint-omarchy`
+(rootful podman, `-E` keeps the GHCR login), then pushes
 `ghcr.io/wegweg7979/arch-bootc-omarchy` as `:latest` plus a dated
-`:YYYYMMDD-<sha>` tag. Systems pulling `:latest` pick the new image up on
-their next `bootc upgrade`. The ephemeral boot test (`test/omarchy-test.sh`)
-is not run in CI — hosted runners have no KVM; lint is the gate. GitHub
-disables scheduled workflows after 60 days without repository activity, so
-if the repo goes quiet for two months, re-enable or dispatch the workflow
-once from the Actions tab.
+`:YYYYMMDD-<sha>` tag for pinning/rollback. Every run is a clean build on the
+ephemeral runner (fresh `archlinux:latest`, no layer cache). Divergences from
+the Fedora workflow, kept deliberate: no kernel-pin job (Arch is rolling),
+no cosign signing (no `sigstoreSigned` policy or `SIGNING_SECRET` on the Arch
+box), and no bcvk boot test (`test/omarchy-test.sh` needs KVM, which hosted
+runners lack — `bootc container lint` is the gate).
+`.github/workflows/lint.yml` runs ShellCheck (warning+) over the shell scripts
+on PRs and pushes.
 
-`just publish-omarchy` (local, needs a PAT with `write:packages`) tags `localhost/arch-bootc-omarchy:latest` and pushes
+The base image enables `bootc-fetch-apply-updates.timer`, so an installed box
+stages a new `:latest` hourly after boot and then every 8h (2h random delay)
+and boots into it; `bootc rollback` reverts a bad week. GitHub disables
+scheduled workflows after 60 days without repository activity — if the repo
+goes quiet for two months, re-enable the workflow or dispatch it once.
+
+`just publish-omarchy` (local, needs a PAT with `write:packages`) tags
+`localhost/arch-bootc-omarchy:latest` and pushes
 it to `ghcr.io/wegweg7979/arch-bootc-omarchy:latest` (run
 `just publish-omarchy-login` first — a classic PAT with `write:packages` and
 `read:packages`). The GHCR package must be set **PUBLIC** for anonymous

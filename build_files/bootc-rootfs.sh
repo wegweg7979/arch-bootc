@@ -10,6 +10,7 @@
 #   /usr/local stays a real directory (bootc guidance for derivable base images)
 set -euo pipefail
 
+# shellcheck disable=SC2114 # intentional: converting a rootfs into bootc layout
 rm -rf /boot /home /root /srv /opt /mnt /var \
        /usr/lib/sysimage/log /usr/lib/sysimage/cache/pacman/pkg
 

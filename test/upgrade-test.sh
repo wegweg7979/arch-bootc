@@ -76,8 +76,7 @@ ssh_vm() {
 }
 
 wait_ssh() {
-    local i
-    for i in $(seq 1 120); do
+    for _ in $(seq 1 120); do
         if ssh_vm true 2>/dev/null; then return 0; fi
         sleep 1
     done
@@ -102,11 +101,11 @@ start_vm() {
 }
 
 reboot_vm() {
-    local old new i
+    local old new
     old="$(ssh_vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)"
     [ -n "$old" ] || fail "VM not reachable before reboot"
     ssh_vm 'systemctl reboot --no-block' >/dev/null 2>&1 || true
-    for i in $(seq 1 120); do
+    for _ in $(seq 1 120); do
         sleep 1
         new="$(ssh_vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)"
         if [ -n "$new" ] && [ "$new" != "$old" ]; then

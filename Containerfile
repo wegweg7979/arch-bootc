@@ -110,6 +110,7 @@ COPY configs/dracut/20-systemd-dirs.conf /usr/lib/dracut/dracut.conf.d/20-system
 
 RUN systemctl enable systemd-networkd.service systemd-resolved.service \
         systemd-timesyncd.service sshd.service bootc-skel-populate.service \
+        bootc-fetch-apply-updates.timer \
     && systemctl mask systemd-firstboot.service
 
 # Deterministic defaults; systemd will generate a real machine-id on first boot.
