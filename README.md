@@ -349,3 +349,12 @@ booting the image under bcvk):
   `bootc: skipping local initramfs rebuild` and finish cleanly instead of
   failing every boot; initramfs-level hardware changes belong in a bootc
   image build, not a runtime rebuild.
+
+### Publishing
+
+`just publish-omarchy` tags `localhost/arch-bootc-omarchy:latest` and pushes
+it to `ghcr.io/wegweg7979/arch-bootc-omarchy:latest` (run
+`just publish-omarchy-login` first — a classic PAT with `write:packages` and
+`read:packages`). The GHCR package must be set **PUBLIC** for anonymous
+pulls: the [hurunagus-installer](https://github.com/wegweg7979/hurunagus-installer)
+CI gate (`variants.conf`) pulls it anonymously.

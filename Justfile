@@ -107,3 +107,26 @@ lint-omarchy:
 [group('check')]
 test-omarchy-boot: build-omarchy
     ./test/omarchy-test.sh
+
+# Publish Omarchy image to GHCR ------------------------------------------------
+
+omarchy_remote := "ghcr.io/wegweg7979/arch-bootc-omarchy:latest"
+
+# Tag the Omarchy image as the GHCR ref and push it (base/desktop/sealed stay local-only).
+[group('build')]
+publish-omarchy:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! podman login --get-login ghcr.io >/dev/null 2>&1; then
+        echo "error: not logged in to ghcr.io - run: just publish-omarchy-login" >&2
+        exit 1
+    fi
+    podman tag {{omarchy_image}} {{omarchy_remote}}
+    podman push {{omarchy_remote}}
+    echo "Pushed {{omarchy_remote}}"
+
+# Log in to GHCR (interactive; run it yourself in a terminal).
+# Needs a classic PAT from github.com/settings/tokens with write:packages and read:packages.
+[group('build')]
+publish-omarchy-login:
+    podman login ghcr.io
