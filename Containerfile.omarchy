@@ -326,13 +326,33 @@ RUN set -euxo pipefail; \
 # without it (both probed). Unsigned means Secure Boot installs still
 # need the sealed variant / enrolled keys; with Secure Boot off, shim
 # chains to grubx64.efi as on Fedora.
-# grubx64.efi is built with grub-mkimage -p /EFI/archlinux (the Fedora
-# grub2-mkimage pattern): grub-mkstandalone has no ESP prefix option and
-# defaults to (memdisk)/boot/grub (probed). The module set covers
-# bootupd's static configs (blsuki provides `blscfg` in GRUB 2.16,
-# efifwsetup provides `fwsetup`, password_pbkdf2, loadenv), BLS kernel
-# loading (linux/initrd - 2.16 has no linuxefi module), GPT/MBR, the
+# grubx64.efi is built with grub-mkimage -p /EFI/archlinux, mirroring
+# Fedora exactly (verified by strings: Fedora's grubx64.efi embeds the
+# device-less prefix /EFI/fedora, and the Arch build embeds its -p
+# argument literally - no device is defaulted at build time, probed
+# with -p '(md/md-boot)/grub2' and -p '($boot)/grub2' candidates).
+# grub-mkstandalone has no ESP prefix option and defaults to
+# (memdisk)/boot/grub (probed). The device-less prefix is deliberate:
+# at runtime GRUB binds the firmware boot device to it (probed under
+# OVMF: prefix=(hd0,gpt1)/EFI/archlinux), so the bootupd stub loads
+# from the ESP on any disk layout, then its search sets prefix to the
+# /boot partition for the real grub.cfg. A literal ($boot)/grub2
+# embedded prefix does not work (probed under OVMF: prefix=($boot)/
+# grub2 with $boot unset before the stub runs, stub never loads), and
+# (hd0,gpt2)/grub2 only works by hardcoding the disk. Live VM
+# 2026-12-27: GRUB dropped to grub> immediately with
+# prefix='(md/md-boot)/grub2', config_directory unset, ?=22; manually
+# setting root=(hd0,gpt2) and prefix=($root)/grub2 + normal loads the
+# BLS entries and boots to the login prompt.
+# The module set covers bootupd's static configs (`[`/test is
+# load-bearing: without test.mod the stub's conditionals fail with
+# "can't find command `['" and the boot chain dies - probed under
+# OVMF; blsuki provides `blscfg` in GRUB 2.16, efifwsetup provides
+# `fwsetup`, password_pbkdf2, loadenv), BLS kernel loading
+# (linux/initrd - 2.16 has no linuxefi module), GPT/MBR, the
 # filesystems a /boot can live on, md/LVM, and initrd decompressors.
+# The build-time guard below fails loud if the embedded prefix is not
+# the device-less /EFI/<vendor> string or contains md/md-boot.
 # No grub.cfg is staged in the payload: bootupd install copies the
 # payload to the ESP and then overwrites EFI/<vendor>/grub.cfg with
 # grub-static-efi.cfg from /usr/lib/bootupd/grub2-static.
@@ -356,11 +376,16 @@ RUN set -euxo pipefail; \
         part_gpt part_msdos fat ext2 btrfs xfs \
         lvm mdraid1x raid5rec raid6rec \
         blsuki bli linux \
-        normal configfile \
+        normal configfile test \
         search search_fs_uuid search_fs_file search_label \
         loadenv gzio xzio lzopio zstd \
         efifwsetup password_pbkdf2 \
         efi_gop gfxterm all_video font date datetime serial; \
+    grep -a -q "/EFI/${vendor}" "${grubdir}/grubx64.efi"; \
+    if grep -a -q 'md/md-boot' "${grubdir}/grubx64.efi"; then \
+        echo "grubx64.efi embeds an md/md-boot prefix - refusing to stage a broken payload" >&2; \
+        exit 1; \
+    fi; \
     install -m 0644 /usr/share/shim/shimx64.efi "${shimdir}/shimx64.efi"; \
     ln -sfn /usr/bin/grub-editenv /usr/bin/grub2-editenv; \
     bootupctl backend generate-update-metadata /; \
