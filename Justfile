@@ -54,10 +54,13 @@ test-sealed: build
     ./test/sealed-test.sh
 
 # Install the base image to a qcow2 disk (kept for manual boot/testing).
+# --composefs-backend: the image is dual-backend (ships prepare-root.conf
+# for the Anaconda ostree path); bcvk self-installs would otherwise
+# default to ostree. See README "Dual backend".
 [group('disk')]
 disk:
     mkdir -p test/tmp
-    bcvk to-disk --format qcow2 --disk-size {{disk_size}} {{base_image}} test/tmp/arch-bootc.qcow2
+    bcvk to-disk --composefs-backend --format qcow2 --disk-size {{disk_size}} {{base_image}} test/tmp/arch-bootc.qcow2
 
 # Remove generated test artifacts (does NOT touch secrets/).
 [group('clean')]
@@ -84,10 +87,11 @@ test-desktop-boot: build-desktop
     ./test/desktop-test.sh
 
 # Install the desktop image to a qcow2 disk (kept for manual boot/testing).
+# --composefs-backend: see `disk` above (dual-backend image).
 [group('disk')]
 disk-desktop:
     mkdir -p test/tmp
-    bcvk to-disk --format qcow2 --disk-size {{disk_size}} {{desktop_image}} test/tmp/arch-bootc-desktop.qcow2
+    bcvk to-disk --composefs-backend --format qcow2 --disk-size {{disk_size}} {{desktop_image}} test/tmp/arch-bootc-desktop.qcow2
 
 # Omarchy variant (full) -------------------------------------------------------
 

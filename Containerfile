@@ -71,8 +71,22 @@ RUN pacman -S --noconfirm --needed \
     && rm -rf /usr/lib/sysimage/cache/pacman/pkg/*
 
 # Composefs-native marker (also allows bootc container lint to skip the
-# ostree-specific /ostree symlink & prepare-root.conf requirements).
+# ostree-specific /ostree symlink requirements).
 COPY configs/composefs/setup-root-conf.toml /usr/lib/composefs/setup-root-conf.toml
+
+# Dual-backend image: also ship ostree's prepare-root.conf (content copied
+# byte-for-byte from Fedora's hurunagus images). Anaconda installs via
+# bootc's ostree backend (its installer-side fake prepare-root.conf poisons
+# bootc 1.17.5 backend detection; ks --composefs is unplumbed upstream), and
+# that deployment dies at initrd-switch-root if prepare-root.conf is missing
+# from both the deployed /usr and the initramfs (50ostree copies it from
+# /usr/lib at dracut time - hence this COPY sits before the initramfs RUN).
+# Backend detection reads the RUNNING root (install.rs: rootfs = "/"), so
+# an external installer (--source-imgref) is unaffected by the image copy;
+# a self-install from this image (bcvk to-disk reuses the image as the
+# installer) sees it - pass --composefs-backend to bcvk to keep the
+# composefs-native default there. See README "Bootloader (bootupd)".
+COPY configs/ostree/prepare-root.conf /usr/lib/ostree/prepare-root.conf
 
 # Install defaults: ext4 root + discoverable partitions.
 COPY configs/bootc/install/00-arch.toml /usr/lib/bootc/install/00-arch.toml

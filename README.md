@@ -92,15 +92,16 @@ does the following:
   `ostree`, `podman`, `skopeo`, `openssh`, `dbus`, `shadow`, filesystem tools,
   `bubblewrap`, `sbctl`. No desktop.
 - **composefs-native** — ships `/usr/lib/composefs/setup-root-conf.toml`
-  (`[etc] mount = "bind"`, `[var] mount = "bind"`) and no ostree
-  `prepare-root.conf`, which makes `bootc install` select the composefs
-  backend automatically.
+  (`[etc] mount = "bind"`, `[var] mount = "bind"`). It also ships ostree's
+  `/usr/lib/ostree/prepare-root.conf` (Fedora-identical, see "Bootloader
+  (bootupd)" below): a dual-backend image for both install paths.
 - **`rw` kernel argument in `/usr/lib/bootc/kargs.d/10-rootfs-rw.toml`** — BLS
   installs add `rw` themselves, but a UKI carries its own command line built
   from `kargs.d`; without it the root partition and `/etc`/`/var` binds are
   read-only (see `docs/RESEARCH.md`).
-- **initramfs** — dracut with `add_dracutmodules+=" bootc "` (module
-  `51bootc`, which mounts composefs and `/etc`/`/var` state) and
+- **initramfs** — dracut with `add_dracutmodules+=" bootc ostree "` (modules
+  `51bootc`, which mounts composefs and `/etc`/`/var` state, and `50ostree`,
+  which carries `ostree-prepare-root` + `prepare-root.conf`) and
   `systemdsystemunitdir=/usr/lib/systemd/system` for the usr-merged Arch
   layout. Built into `/usr/lib/modules/$kver/initramfs.img`.
 - **filesystem layout** — `/boot` empty, `/var` empty in the image,
@@ -223,6 +224,7 @@ build_files/
   bootc-rootfs.sh         bootc filesystem layout mutation
 configs/
   composefs/setup-root-conf.toml   composefs-native marker + defaults
+  ostree/prepare-root.conf         ostree-backend marker (Anaconda path)
   bootc/install/00-arch.toml       default fs + discoverable partitions
   bootc/kargs.d/10-rootfs-rw.toml  `rw` karg needed for UKI cmdline
   dracut/*.conf                    enable bootc module, fix Arch paths
@@ -365,6 +367,18 @@ shim→GRUB chain. The `bcvk to-disk` path is unchanged (systemd-boot); only
 the Anaconda path boots GRUB. Proper fix is upstream (Anaconda should honor
 kickstart `--bootloader`; see [bootc#1778](https://github.com/bootc-dev/bootc/issues/1778)) —
 if that lands, this image could drop bootupd.
+
+**Dual backend:** Anaconda's installer-side fake `prepare-root.conf` forces
+bootc 1.17.5 backend detection to the ostree backend (its ks `--composefs`
+is unplumbed upstream; see [bootc#1400](https://github.com/bootc-dev/bootc/issues/1400)/[#1410](https://github.com/bootc-dev/bootc/issues/1410)
+context), so the base image ships both markers:
+`setup-root-conf.toml` (composefs-native, bcvk path) and Fedora-identical
+`prepare-root.conf` (`[composefs] enabled=yes`, `[sysroot] readonly=true`),
+which 50ostree also copies into the initramfs — without it the ostree
+deployment dies at initrd-switch-root. Backend detection reads the *running*
+installer root, so an external `--source-imgref` install is unaffected by
+the image copy; bcvk self-installs run from the image itself, so pass
+`bcvk to-disk --composefs-backend` there to keep the composefs-native default.
 
 ### Publishing
 

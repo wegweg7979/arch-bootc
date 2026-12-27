@@ -115,6 +115,20 @@ bootloader_pkgs="$(ssh_vm 'pacman -Q grub shim efibootmgr')" \
     || fail "pacman -Q grub shim efibootmgr failed (a bootupd payload package is missing)"
 echo "$bootloader_pkgs"
 
+log "Checking dual-backend markers (composefs-native + ostree prepare-root)"
+ssh_vm 'test -e /usr/lib/composefs/setup-root-conf.toml' \
+    || fail "/usr/lib/composefs/setup-root-conf.toml missing (composefs-native marker dropped)"
+echo "OK: /usr/lib/composefs/setup-root-conf.toml exists"
+ssh_vm 'test -s /usr/lib/ostree/prepare-root.conf' \
+    || fail "/usr/lib/ostree/prepare-root.conf missing (Anaconda ostree-backend boot would die at switch-root)"
+echo "OK: /usr/lib/ostree/prepare-root.conf exists"
+ssh_vm 'kver=$(ls /usr/lib/modules | sort -V | tail -n1); lsinitrd /usr/lib/modules/$kver/initramfs.img | grep -q ostree-prepare-root.service' \
+    || fail "initramfs lacks ostree-prepare-root.service (50ostree dracut module not included)"
+echo "OK: initramfs carries ostree-prepare-root.service"
+ssh_vm 'kver=$(ls /usr/lib/modules | sort -V | tail -n1); lsinitrd /usr/lib/modules/$kver/initramfs.img | grep -q usr/lib/ostree/ostree-prepare-root' \
+    || fail "initramfs lacks usr/lib/ostree/ostree-prepare-root binary (50ostree dracut module not included)"
+echo "OK: initramfs carries usr/lib/ostree/ostree-prepare-root binary"
+
 log "Checking first-boot hardware queue is armed"
 # The queue file is consumed by omarchy-provision-hardware on first boot, so
 # it may already be gone (or the unit may have retired the manifest) by the
