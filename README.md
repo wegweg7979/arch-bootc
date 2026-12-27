@@ -393,7 +393,19 @@ on later boots.
 
 ### Publishing
 
-`just publish-omarchy` tags `localhost/arch-bootc-omarchy:latest` and pushes
+`.github/workflows/build-omarchy.yml` rebuilds the Omarchy variant on GitHub
+Actions every Monday 04:23 UTC (and on manual `workflow_dispatch`): it builds
+the base then `Containerfile.omarchy` from a fresh `archlinux:latest` with no
+layer cache, runs `bootc container lint`, and pushes
+`ghcr.io/wegweg7979/arch-bootc-omarchy` as `:latest` plus a dated
+`:YYYYMMDD-<sha>` tag. Systems pulling `:latest` pick the new image up on
+their next `bootc upgrade`. The ephemeral boot test (`test/omarchy-test.sh`)
+is not run in CI — hosted runners have no KVM; lint is the gate. GitHub
+disables scheduled workflows after 60 days without repository activity, so
+if the repo goes quiet for two months, re-enable or dispatch the workflow
+once from the Actions tab.
+
+`just publish-omarchy` (local, needs a PAT with `write:packages`) tags `localhost/arch-bootc-omarchy:latest` and pushes
 it to `ghcr.io/wegweg7979/arch-bootc-omarchy:latest` (run
 `just publish-omarchy-login` first — a classic PAT with `write:packages` and
 `read:packages`). The GHCR package must be set **PUBLIC** for anonymous
