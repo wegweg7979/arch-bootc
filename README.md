@@ -349,8 +349,8 @@ setup) — the same post-install step as the other variants. In the ephemeral
 bcvk test the splash greeter gets no DRM device; that failure is expected
 and the test asserts config/units/packages only.
 
-Two bootc adaptations are baked into this variant (both were found by
-booting the image under bcvk):
+Three bootc adaptations are baked into this variant (found booting the image
+under bcvk and probing its payload):
 
 - **Firewall rules pre-baked, UFW left disabled.**
   `omarchy-apply-system` runs with `OMARCHY_FIREWALL_RULES_ONLY=1` (the
@@ -371,6 +371,17 @@ booting the image under bcvk):
   `bootc: skipping local initramfs rebuild` and finish cleanly instead of
   failing every boot; initramfs-level hardware changes belong in a bootc
   image build, not a runtime rebuild.
+- **Deferred hardware queue runs against baked hardware packages.**
+  The hardware packages the first-boot queue and hardware migrations need
+  (Vulkan/VAAPI/SOF/thermald/lpmd) are baked into the image, so the
+  hardware leaves find them present instead of calling `omarchy-pkg-add`
+  for unbaked packages. The one leaf that adds a Razer-only package with
+  raw `pacman -S openrazer-driver`
+  (`install/hardware/razer.sh`) is gated on `arch-ostree`. If a
+  model-specific hardware leaf still asks for an unbaked package,
+  `pkg.py add` in deferred-hardware mode
+  (`OMARCHY_IMAGE_DEFERRED_HARDWARE=1`) warns and lets the queue
+  continue.
 
 ### Bootloader (bootupd)
 
@@ -418,9 +429,16 @@ symlinked from `/usr/bin/`) provide the immutable code paths:
   (`/run/ostree-booted`), keeping the `OMARCHY_DISTRO` /
   `OMARCHY_OSTREE_MARKER` / `OMARCHY_OS_RELEASE_PATH` seams.
 - **Dispatchers** prepended to `omarchy-update`,
-  `omarchy-update-available` and `omarchy-pkg-{add,drop,present,missing}`:
-  on `arch-ostree` they exec the sibling (`update`, `update-available`,
-  `pkg.py`); the mutable bodies are untouched.
+  `omarchy-update-available`, `omarchy-pkg-{add,drop,present,missing}`,
+  `omarchy-pkg-add-curated` and `omarchy-pkg-aur-add`: on `arch-ostree`
+  they exec the sibling (`update`, `update-available`, `pkg.py`); the
+  mutable bodies are untouched. `omarchy-pkg-add-curated` and
+  `omarchy-pkg-aur-add` exec `arch-ostree/pkg.py add`, and the Install
+  menus route through `omarchy-pkg-add-curated` (`omarchy-install-app`,
+  `omarchy-install-and-launch`, `omarchy-install-ai-cli`).
+  `omarchy-pkg-install`, `omarchy-pkg-remove` and
+  `omarchy-pkg-aur-install` exec `arch-ostree/pkg-tui-refuse` on
+  `arch-ostree`: an immutable refusal on stderr and exit 1.
 - **`arch-ostree/update`**: `bootc upgrade` stages the new image (sudo —
   bootc has no polkit path), then `omarchy-migrate` + post-update hook
   (against the *old* image; the staged deployment's migrations run on
@@ -431,20 +449,36 @@ symlinked from `/usr/bin/`) provide the immutable code paths:
   contract.
 - **`arch-ostree/pkg.py`**: presence is `pacman -Q` or an installed
   Flatpak app. `add` of anything not baked fails with a
-  bake-it-and-rebase message (never a doomed runtime pacman);
+  bake-it-and-rebase message (never a doomed runtime pacman); with
+  `OMARCHY_IMAGE_DEFERRED_HARDWARE=1` (exported by
+  `omarchy-provision-hardware` for the first-boot hardware leaves) `add`
+  of an unbaked package instead warns on stderr and exits 0 so the
+  deferred queue advances instead of wedging (warn-and-continue), while a
+  normal `add` still exits 1 with the bake message.
   `drop` uninstalled/absent is fine, dropping a baked package fails
   loud. Migrations that would wedge on this — direct pacman swaps,
   kernel swaps, snapper/limine/mkinitcpio rebuilds, the AUR brave swap,
   tensaku/owe-lockfeed adds, drops of baked packages — are **gated** in
-  place by the patcher (sourced-safe early exit + why comment); a few
-  unconditional adds are instead **baked** (`dua-cli`, `mpv-mpris`,
-  `udiskie`, `lsp-plugins-lv2`, `libfprint`). `omarchy-migrate` no
+  place by the patcher (sourced-safe early exit + why comment), plus
+  `install/hardware/razer.sh` (the one deferred hardware leaf with a raw
+  `pacman -S openrazer-driver`); a few unconditional adds are instead
+  **baked** (`dua-cli`, `mpv-mpris`, `udiskie`, `lsp-plugins-lv2`,
+  `libfprint`), as are the eight hardware packages the first-boot
+  hardware queue and migrations 1784401744 / 1796196139 call
+  `omarchy-pkg-add` for — `vulkan-intel`, `vulkan-radeon`,
+  `sof-firmware`, `intel-media-driver`, `libva-intel-driver`,
+  `vpl-gpu-rt`, `thermald`, `intel-lpmd` — so VAAPI, Vulkan, SOF audio,
+  thermald and lpmd work on real hardware. `omarchy-migrate` no
   longer waits on the pacman lock.
-- **Skel markers stripped**: the first-install seeding left 457 empty
-  migration markers in `/etc/skel/.local/state/omarchy/migrations`,
-  which would tell a fresh user's `omarchy-migrate` that everything
-  already ran. The final build guard removes them (other skel state,
-  e.g. toggles, is kept) so a fresh home runs its migrations.
+- **Skel markers kept**: the `omarchy` package itself ships an empty
+  done-marker in `/etc/skel/.local/state/omarchy/migrations/<name>.sh`
+  for every migration script, and the image keeps them (the build guard
+  asserts marker count == migration count). A fresh user's skel copy
+  therefore tells `omarchy-migrate` all historical migrations are done
+  (upstream fresh-install behaviour; first-run work lives in
+  `install/user/first-run/*`). Stripping them (an earlier version did)
+  made every new home replay 457 upgrade migrations and abort at
+  1784401744 on unbaked hardware adds.
 
 **First-boot skel population:** Anaconda creates the human user
 (`useradd -R <sysroot> -m`) before the ostree deployment exists at that

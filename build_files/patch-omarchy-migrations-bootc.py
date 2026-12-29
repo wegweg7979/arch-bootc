@@ -9,10 +9,16 @@ What it does:
 
 1. Prepends the arch-ostree dispatcher to omarchy-update,
    omarchy-update-available, omarchy-pkg-add, omarchy-pkg-drop,
-   omarchy-pkg-present and omarchy-pkg-missing (the mutable bodies below
-   the dispatcher are untouched). On an arch-ostree host the immutable
-   siblings under arch-ostree/ (shipped from configs/arch-ostree/) run
-   instead; everywhere else the dispatchers are no-ops.
+   omarchy-pkg-present, omarchy-pkg-missing, omarchy-pkg-add-curated
+   (dispatches to arch-ostree/pkg.py add) and omarchy-pkg-aur-add
+   (likewise), plus omarchy-pkg-install, omarchy-pkg-remove and
+   omarchy-pkg-aur-install (which dispatch to arch-ostree/pkg-tui-refuse:
+   the fuzz TUIs run pacman/yay transactions that cannot run against the
+   read-only /usr, so they refuse on an immutable host). The mutable
+   bodies below the dispatcher are untouched. On an arch-ostree host the
+   immutable siblings under arch-ostree/ (shipped from
+   configs/arch-ostree/) run instead; everywhere else the dispatchers
+   are no-ops.
 
 2. Adds an early return inside omarchy-migrate's
    wait_for_pacman_transaction on arch-ostree (image package transactions
@@ -28,7 +34,12 @@ What it does:
    a one-line why comment:
        [[ "${OMARCHY_DISTRO:-$(omarchy-distro 2>/dev/null || echo arch)}" == arch-ostree ]] && { return 0 2>/dev/null || exit 0; }
 
-4. Verifies the migrations it left alone: any remaining executed
+4. Gates deferred hardware leaves whose substance cannot run on an
+   immutable host (see GATED_HARDWARE below; e.g. install/hardware/razer.sh
+   runs a raw pacman -S against the read-only /usr). Same gate comment,
+   GATE_LINE and shebang-aware insertion as the migration gating.
+
+5. Verifies the migrations it left alone: any remaining executed
    pacman-transaction / boot-rebuild / snapper line must be in the
    REVIEWED_SAFE table below (read individually; guard exits 0 or the
    command is unreachable on this image). An unreviewed hit fails the
@@ -46,6 +57,7 @@ migration on every standalone `omarchy-migrate` run.
 Seams for scratch falsification (defaults are the in-image paths):
   ARCHBOOTC_PATCH_BIN_DIR         dir holding omarchy-update etc.
   ARCHBOOTC_PATCH_MIGRATIONS_DIR  dir holding the migration .sh files
+  ARCHBOOTC_PATCH_OMARCHY_DIR     Omarchy share dir (holds install/ etc.)
 """
 
 import os
@@ -56,6 +68,7 @@ BIN_DIR = os.environ.get("ARCHBOOTC_PATCH_BIN_DIR", "/usr/bin")
 MIGRATIONS_DIR = os.environ.get(
     "ARCHBOOTC_PATCH_MIGRATIONS_DIR", "/usr/share/omarchy/migrations"
 )
+OMARCHY_DIR = os.environ.get("ARCHBOOTC_PATCH_OMARCHY_DIR", "/usr/share/omarchy")
 
 GATE_MARKER = "arch-bootc: gated on arch-ostree"
 GATE_LINE = (
@@ -162,6 +175,9 @@ GATED_MIGRATIONS = {
     "1797807424.sh": "sources asus boot fix and runs omarchy-boot-rebuild (Zenbook A14 PSR)",
 }
 
+# Deferred hardware leaves (relative to OMARCHY_DIR) gated the same way.
+GATED_HARDWARE = {"install/hardware/razer.sh": "raw `pacman -S linux-omarchy-openrazer openrazer-driver` cannot run against the read-only /usr; use omarchy-pkg-add in the image build"}
+
 # Files the verification scan may still find executed pacman-transaction /
 # boot-rebuild / snapper lines in, each read individually at authoring
 # time. Values are the reason the hit is safe on this image.
@@ -250,6 +266,34 @@ DISPATCHERS = {
         '# omarchy:args=<packages...>\n\n'
         + dispatcher(sibling("pkg.py", "missing"))
         + '\nfor pkg in "$@"; do\n',
+    ),
+    "omarchy-pkg-add-curated": (
+        "policy=/usr/share/polkit-1/actions/org.omarchy.pkg-add-curated.policy\n",
+        dispatcher(sibling("pkg.py", "add")) + "\npolicy=/usr/share/polkit-1/actions/org.omarchy.pkg-add-curated.policy\n",
+    ),
+    "omarchy-pkg-aur-add": (
+        '# omarchy:args=<packages...>\n\nif omarchy-pkg-missing "$@"; then\n',
+        '# omarchy:args=<packages...>\n\n'
+        + dispatcher(sibling("pkg.py", "add"))
+        + '\nif omarchy-pkg-missing "$@"; then\n',
+    ),
+    "omarchy-pkg-install": (
+        "# omarchy:requires-sudo=true\n\nfzf_args=(\n",
+        "# omarchy:requires-sudo=true\n\n"
+        + dispatcher(sibling("pkg-tui-refuse"))
+        + "\nfzf_args=(\n",
+    ),
+    "omarchy-pkg-remove": (
+        "# omarchy:requires-sudo=true\n\nfzf_args=(\n",
+        "# omarchy:requires-sudo=true\n\n"
+        + dispatcher(sibling("pkg-tui-refuse"))
+        + "\nfzf_args=(\n",
+    ),
+    "omarchy-pkg-aur-install": (
+        "# omarchy:requires-sudo=true\n\nfzf_args=(\n",
+        "# omarchy:requires-sudo=true\n\n"
+        + dispatcher(sibling("pkg-tui-refuse"))
+        + "\nfzf_args=(\n",
     ),
 }
 
@@ -340,6 +384,26 @@ def main() -> int:
         gated += 1
         print(f"{path}: gated — {reason}")
     print(f"gated {gated} migrations ({len(GATED_MIGRATIONS)} listed)")
+
+    # 2b. Gate deferred hardware leaves.
+    for relpath, reason in sorted(GATED_HARDWARE.items()):
+        path = os.path.join(OMARCHY_DIR, relpath)
+        if not os.path.isfile(path):
+            sys.exit(f"ERROR: gated hardware leaf missing: {path}")
+        text = open(path, encoding="utf-8").read()
+        if GATE_MARKER in text:
+            print(f"{path}: already gated")
+            continue
+        if not text.strip():
+            sys.exit(f"ERROR: gated hardware leaf is empty: {path}")
+        gate = f"# {GATE_MARKER} — {reason}\n{GATE_LINE}\n"
+        if text.startswith("#!"):
+            first, _, rest = text.partition("\n")
+            new_text = f"{first}\n{gate}{rest}"
+        else:
+            new_text = gate + text
+        open(path, "w", encoding="utf-8").write(new_text)
+        print(f"{path}: gated — {reason}")
 
     # 3. Verification scan: no unreviewed executed transaction may remain
     #    in an ungated migration.

@@ -163,6 +163,9 @@ check "testuser home dir owner" "testuser" "$home_owner"
 ssh_vm 'su - testuser -c "mkdir -p ~/.cache && touch ~/.cache/.probe"' \
     || fail "testuser cannot create ~/.cache/.probe in own home after population"
 echo "OK: testuser can create ~/.cache/.probe"
+ssh_vm 'test -f /home/testuser/.local/state/omarchy/migrations/1778623107.sh' \
+    || fail "testuser home lacks skel migration markers (fresh user would replay all 457 migrations)"
+echo "OK: testuser home has skel migration markers"
 ssh_vm 'test -f /var/lib/bootc-skel-populate/testuser.done' \
     || fail "marker /var/lib/bootc-skel-populate/testuser.done missing"
 echo "OK: marker /var/lib/bootc-skel-populate/testuser.done written"
@@ -211,11 +214,24 @@ else
     echo "OK: no /sysroot/ostree/repo on this composefs-native boot; ostree admin status not required to succeed (symlink itself verified)"
 fi
 
-log "Checking skel migration markers are stripped"
-marker_count="$(ssh_vm 'find /etc/skel/.local/state/omarchy/migrations -type f 2>/dev/null | wc -l')" \
+log "Checking skel migration markers are kept"
+# The omarchy package ships an empty done-marker in
+# /etc/skel/.local/state/omarchy/migrations/<name>.sh for every migration
+# script, and the image keeps them (build guard asserts count equality).
+# A fresh skel-populated home therefore already has every marker and
+# omarchy-migrate --pending reports nothing (upstream fresh-install
+# behaviour); stripping them made fresh users replay every upgrade
+# migration and abort on unbaked hardware packages.
+migration_count="$(ssh_vm 'find /usr/share/omarchy/migrations -maxdepth 1 -type f -name "*.sh" | wc -l')" \
+    || fail "counting migration scripts failed"
+marker_count="$(ssh_vm 'find /etc/skel/.local/state/omarchy/migrations -maxdepth 1 -type f -name "*.sh" 2>/dev/null | wc -l')" \
     || fail "counting skel migration markers failed"
+migration_count="$(printf '%s' "$migration_count" | tr -d '[:space:]')"
 marker_count="$(printf '%s' "$marker_count" | tr -d '[:space:]')"
-check "skel migration marker count" "0" "$marker_count"
+if [ "$marker_count" = "0" ]; then
+    fail "no skel migration markers in /etc/skel (fresh user would replay all upgrade migrations)"
+fi
+check "skel migration marker count equals migration count" "$migration_count" "$marker_count"
 
 log "Checking omarchy-distro dispatch token"
 distro_token="$(ssh_vm 'command -v omarchy-distro >/dev/null && OMARCHY_OSTREE_MARKER=/nonexistent-archfix-marker omarchy-distro')" \
@@ -256,6 +272,34 @@ ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-missing definitely-not-baked-arch
     || fail "omarchy-pkg-missing <missing> should exit 0"
 echo "OK: missing agrees (baked=1, missing=0)"
 
+log "Checking baked hardware packages (deferred-hardware queue / VAAPI / Vulkan / SOF)"
+hw_pkgs="$(ssh_vm 'pacman -Q vulkan-intel vulkan-radeon sof-firmware intel-media-driver libva-intel-driver vpl-gpu-rt thermald intel-lpmd')" \
+    || fail "a baked hardware package is missing from the image"
+echo "$hw_pkgs"
+
+ssh_vm 'OMARCHY_DISTRO=arch-ostree OMARCHY_IMAGE_DEFERRED_HARDWARE=1 omarchy-pkg-add definitely-not-baked-archfix-pkg 2>/tmp/pkg-add-defer.err; rc=$?; test "$rc" = 0 && grep -qi skipping /tmp/pkg-add-defer.err' \
+    || fail "deferred-hardware omarchy-pkg-add of an unbaked package must warn and exit 0"
+echo "OK: deferred-hardware pkg-add warns and exits 0"
+
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-add-curated dua-cli >/dev/null' \
+    || fail "omarchy-pkg-add-curated <baked> should exit 0 on arch-ostree"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-add-curated definitely-not-baked-archfix-pkg >/dev/null 2>/tmp/pkg-curated.err; rc=$?; test "$rc" = 1 && grep -qi bake /tmp/pkg-curated.err' \
+    || fail "omarchy-pkg-add-curated <missing> should exit 1 with bake message"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-aur-add dua-cli >/dev/null' \
+    || fail "omarchy-pkg-aur-add <baked> should exit 0 on arch-ostree"
+echo "OK: add-curated and aur-add dispatch to pkg.py on arch-ostree"
+
+log "Checking immutable refusal of the package TUIs"
+for tui in omarchy-pkg-install omarchy-pkg-remove omarchy-pkg-aur-install; do
+    ssh_vm "OMARCHY_DISTRO=arch-ostree $tui >/dev/null 2>/tmp/$tui.err; rc=\$?; test \"\$rc\" = 1 && grep -qi immutable /tmp/$tui.err" \
+        || fail "$tui should refuse (exit 1, immutable message) on arch-ostree"
+done
+echo "OK: pkg-install / pkg-remove / pkg-aur-install refuse on arch-ostree"
+
+ssh_vm 'grep -q "arch-bootc: gated on arch-ostree" /usr/share/omarchy/install/hardware/razer.sh' \
+    || fail "install/hardware/razer.sh is not gated on arch-ostree"
+echo "OK: razer hardware leaf is gated on arch-ostree"
+
 log "Checking gated migration and pending listing as testuser"
 # 1784672586 (direct pacman -S quickshell-git swap) is gated on
 # arch-ostree: running it directly must be a clean no-op, not a pacman
@@ -266,6 +310,9 @@ echo "OK: gated migration 1784672586 exits 0 as testuser"
 ssh_vm 'su - testuser -c "omarchy-migrate --pending" >/tmp/mig-pending.out 2>/tmp/mig-pending.err; rc=$?; { [ "$rc" = 0 ] || [ "$rc" = 1 ]; } && test ! -s /tmp/mig-pending.err' \
     || fail "omarchy-migrate --pending as testuser should exit 0/1 with no error output"
 echo "OK: omarchy-migrate --pending exits 0/1 with no error text"
+ssh_vm 'su - testuser -c "omarchy-migrate --pending >/tmp/mig-pending.testuser 2>/tmp/mig-pending.testuser.err"; rc=$?; test "$rc" = 1 && test ! -s /tmp/mig-pending.testuser && test ! -s /tmp/mig-pending.testuser.err' \
+    || fail "fresh testuser home should have no pending migrations (markers from skel)"
+echo "OK: fresh testuser home has no pending migrations"
 
 ssh_vm 'userdel testuser; rm -rf /home/testuser /var/lib/bootc-skel-populate/testuser.done /var/lib/bootc-skel-populate/testuser.wheel.done' || true
 

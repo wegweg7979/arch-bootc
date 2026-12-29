@@ -1,0 +1,15 @@
+#!/bin/bash
+#
+# Immutable (bootc) sibling of the fuzz-TUI package helpers
+# (bin/omarchy-pkg-install, omarchy-pkg-remove and omarchy-pkg-aur-install,
+# exec'd by their arch-ostree dispatchers). Those TUIs run pacman/yay
+# transactions, which cannot persist into the read-only /usr of a baked
+# bootc image, so on an arch-ostree host they refuse instead of attempting
+# a runtime transaction.
+
+cat >&2 <<'EOF'
+This is an immutable bootc image: packages come from the image build (Containerfile), not from a runtime pacman/AUR transaction.
+Installing or removing a package is an image decision — add or drop it in the build and rebase. 'omarchy pkg add <pkg>' only reports presence.
+EOF
+
+exit 1

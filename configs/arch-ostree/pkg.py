@@ -27,16 +27,24 @@ dispatcher wrappers agree):
 
 Seam (mirrors the fedora sibling): OMARCHY_PKG_DRY_RUN suppresses any
 mutation (the flatpak uninstall in `drop`).
+
+OMARCHY_IMAGE_DEFERRED_HARDWARE=1: deferred hardware leaves add hardware
+packages at first boot (OMARCHY_PKG_DEFER=1 omarchy-pkg-add <pkgs>); an
+unbaked name must not wedge the queue — `add` warns (on stderr) and
+continues without failing, so later steps still run. Bake the package
+into the image build and rebase to actually get it.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
 
-DRY_RUN = bool(__import__("os").environ.get("OMARCHY_PKG_DRY_RUN"))
+DRY_RUN = bool(os.environ.get("OMARCHY_PKG_DRY_RUN"))
+DEFERRED_HARDWARE = os.environ.get("OMARCHY_IMAGE_DEFERRED_HARDWARE") == "1"
 
 
 def flatpak_apps() -> set[str]:
@@ -94,6 +102,12 @@ def cmd_add(args: argparse.Namespace) -> int:
     for pkg in args.pkgs:
         if is_present(pkg, apps):
             print(f"'{pkg}' is already baked into the image (or installed as a flatpak).")
+            continue
+        if DEFERRED_HARDWARE:
+            print(
+                f"'{pkg}' is not baked into the image; skipping it during deferred hardware provisioning (bake it into the image build and rebase)",
+                file=sys.stderr,
+            )
             continue
         print(
             f"'{pkg}' is not baked into the image; bake it into the image "
