@@ -272,6 +272,24 @@ ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-missing definitely-not-baked-arch
     || fail "omarchy-pkg-missing <missing> should exit 0"
 echo "OK: missing agrees (baked=1, missing=0)"
 
+log "Checking omarchy-update-available exit-code contract"
+ssh_vm 'printf "%s\n" "{\"status\":{\"staged\":null}}" >/tmp/bootc-null.json; printf "%s\n" "{\"status\":{\"staged\":{\"image\":\"x\"}}}" >/tmp/bootc-staged.json' \
+    || fail "could not write bootc status fixtures"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree ARCHBOOTC_BOOTC_JSON=/tmp/bootc-null.json omarchy-update-available >/tmp/ua-none.out 2>/tmp/ua-none.err; rc=$?; test "$rc" = 1 && grep -q "up to date" /tmp/ua-none.out' \
+    || fail "update-available with no staged deployment should exit 1 and say up to date"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree ARCHBOOTC_BOOTC_JSON=/tmp/bootc-staged.json omarchy-update-available >/tmp/ua-staged.out; rc=$?; test "$rc" = 0 && grep -q arch-bootc-image /tmp/ua-staged.out' \
+    || fail "update-available with a staged deployment should exit 0 and list arch-bootc-image"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree ARCHBOOTC_BOOTC_JSON=/nonexistent-archfix-fixture omarchy-update-available >/dev/null 2>/tmp/ua-err.err; rc=$?; test "$rc" = 2 && test -s /tmp/ua-err.err' \
+    || fail "update-available with a missing fixture should exit 2 with an error message"
+echo "OK: update-available exit codes (0 staged, 1 up to date, 2 error)"
+
+log "Checking arch-ostree update seams (no bootc transaction)"
+ssh_vm 'su - testuser -c "OMARCHY_DISTRO=arch-ostree ARCHBOOTC_UPDATE_DRIVER=true ARCHBOOTC_UPDATE_MISE=0 ARCHBOOTC_UPDATE_FLATPAK=0 OMARCHY_UPDATE_UNATTENDED=1 omarchy-update >/tmp/update-seam.out 2>&1"; rc=$?; test "$rc" = 0 && grep -q "staged" /tmp/update-seam.out' \
+    || fail "omarchy-update arch-ostree seam (driver=true, unattended) should exit 0 and say staged"
+ssh_vm 'su - testuser -c "OMARCHY_DISTRO=arch-ostree ARCHBOOTC_UPDATE_DRIVER=false ARCHBOOTC_UPDATE_MISE=0 ARCHBOOTC_UPDATE_FLATPAK=0 omarchy-update >/tmp/update-fail.out 2>&1"; rc=$?; test "$rc" = 1 && grep -q "image update failed" /tmp/update-fail.out' \
+    || fail "omarchy-update should exit 1 and report a failed image update"
+echo "OK: arch-ostree update seams (staged exit 0, failed stage exit 1)"
+
 log "Checking baked hardware packages (deferred-hardware queue / VAAPI / Vulkan / SOF)"
 hw_pkgs="$(ssh_vm 'pacman -Q vulkan-intel vulkan-radeon sof-firmware intel-media-driver libva-intel-driver vpl-gpu-rt thermald intel-lpmd')" \
     || fail "a baked hardware package is missing from the image"

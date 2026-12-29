@@ -440,13 +440,25 @@ symlinked from `/usr/bin/`) provide the immutable code paths:
   `omarchy-pkg-aur-install` exec `arch-ostree/pkg-tui-refuse` on
   `arch-ostree`: an immutable refusal on stderr and exit 1.
 - **`arch-ostree/update`**: `bootc upgrade` stages the new image (sudo —
-  bootc has no polkit path), then `omarchy-migrate` + post-update hook
-  (against the *old* image; the staged deployment's migrations run on
-  the next update/login after reboot), then mise and Flatpak updates,
-  then a reboot prompt. **`arch-ostree/update-available`** reports
-  `.status.staged != null` from `bootc status --format json`
-  (ostree-status fallback), keeping the widget's state-file/exit-code
-  contract.
+  bootc has no polkit path — with a background sudo keepalive across the
+  image pull, so migrations whose sudo would otherwise re-prompt do not),
+  then `omarchy-migrate` + post-update hook (against the *old* image; the
+  staged deployment's migrations run on the next update/login after
+  reboot), then mise and Flatpak updates, then a reboot prompt.
+  `-y`/`--yes` or `OMARCHY_UPDATE_UNATTENDED=1` skips that confirmation
+  and prints the reboot-later instruction instead. `omarchy-migrate` /
+  post-update hook failures are reported (red message on stderr) and make
+  the command exit 1, while the image stays staged (rebooting still
+  applies it).
+- **`arch-ostree/update-available`**: reports `.status.staged != null`
+  from `bootc status --format json` (ostree-status fallback: a non-booted
+  deployment newer than the booted one counts as staged), implementing
+  only the 4.6.3 exit-code contract — 0 staged (stdout
+  `arch-bootc-image`), 1 up to date (stdout `Omarchy is up to date`), 2
+  check failed (message on stderr) — with no state files, since
+  `Service.qml` reads only the exit code. The `ARCHBOOTC_BOOTC_JSON`
+  fixture seam points it at a `bootc status --format json` fixture instead
+  of consulting bootc/ostree.
 - **`arch-ostree/pkg.py`**: presence is `pacman -Q` or an installed
   Flatpak app. `add` of anything not baked fails with a
   bake-it-and-rebase message (never a doomed runtime pacman); with
