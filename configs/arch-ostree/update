@@ -1,0 +1,90 @@
+#!/bin/bash
+#
+# Immutable (bootc) sibling of bin/omarchy-update (exec'd by its
+# arch-ostree dispatch). On a baked image there is nothing to install into
+# /usr at runtime — an "update" is applying a newer container image, then a
+# reboot. This keeps the Omarchy update command meaningful on an immutable
+# host:
+#
+#   1. Stage the newest image (bootc upgrade).
+#   2. Run Omarchy migrations + post-update hooks (image-independent, /etc
+#      and $HOME live on /var + /etc, so they carry across a rebase).
+#   3. Update mise-managed tools.
+#   4. Update Flatpak apps (they persist in $HOME / /var/lib/flatpak).
+#   5. Surface "reboot to apply" — the image takes effect only on next boot.
+#
+# NOTE on migrations vs. the staged image: `bootc upgrade` only stages the
+# new deployment; the migrations run below execute from the CURRENT (old)
+# image's /usr/share/omarchy/migrations. The staged deployment's own
+# migrations run on the next update/login after the reboot into it (the
+# login-time omarchy-migrate-notify reminders cover the gap).
+#
+# The mutable Arch body lives in the dispatcher (omarchy-update) and is
+# untouched; it is never reached on an arch-ostree host.
+#
+# Seams for tests:
+#   ARCHBOOTC_UPDATE_DRIVER  the image-apply command (default: bootc upgrade)
+#   ARCHBOOTC_UPDATE_MISE    0/1 to run the mise step (default 1)
+#   ARCHBOOTC_UPDATE_FLATPAK 0/1 to run flatpak update -y (default 1)
+
+set -uo pipefail
+
+echo -e "\e[32m\nApply system image update (immutable)\e[0m"
+
+# --- 1. stage the newest image ------------------------------------------------
+# bootc upgrade is the only driver on this image family (no rpm-ostree, no
+# ujust), and bootc needs root — there is no polkit path, so a non-root run
+# escalates with sudo for this step only.
+update_error=""
+
+update_cmd="${ARCHBOOTC_UPDATE_DRIVER:-bootc upgrade}"
+
+image_runner=()
+if [[ ${update_cmd%% *} == bootc && $EUID -ne 0 ]]; then
+  echo -e "\e[33mThe image update needs root on this host (bootc has no polkit path); asking for sudo.\e[0m"
+  if ! sudo true; then
+    echo -e "\e[0;31mNot authorized — the image update was skipped.\e[0m" >&2
+    exit 1
+  fi
+  image_runner=(sudo)
+fi
+
+echo -e "Running: $update_cmd"
+if ! "${image_runner[@]}" bash -c "$update_cmd" 2>&1 | tee /tmp/arch-bootc-image-update.log; then
+  update_error="image update failed (see /tmp/arch-bootc-image-update.log); no migration ran"
+fi
+
+# --- 2. migrations + post-update hooks (only on a real stage) -----------------
+if [[ -z $update_error ]]; then
+  command -v omarchy-migrate >/dev/null 2>&1 && omarchy-migrate || true
+  command -v omarchy-hook >/dev/null 2>&1 && omarchy-hook post-update || true
+fi
+
+# --- 3. mise + flatpak (persist on /var and $HOME) ----------------------------
+if [[ ${ARCHBOOTC_UPDATE_MISE:-1} == 1 ]] && command -v mise >/dev/null 2>&1; then
+  echo -e "\nUpdating mise tools"
+  mise upgrade || true
+fi
+if [[ ${ARCHBOOTC_UPDATE_FLATPAK:-1} == 1 ]] && command -v flatpak >/dev/null 2>&1; then
+  echo -e "\nUpdating Flatpak apps"
+  flatpak update -y || true
+fi
+
+# --- 4. reboot to apply ---------------------------------------------------------
+if [[ -z $update_error ]]; then
+  echo -e "\n\e[33mImage update staged. A reboot is required for it to take effect.\e[0m"
+  if command -v gum >/dev/null 2>&1; then
+    if gum confirm "Reboot now to apply the Arch bootc image update?"; then
+      command -v omarchy-system-reboot >/dev/null 2>&1 \
+        && omarchy-system-reboot \
+        || systemctl reboot
+    else
+      echo "Reboot later. The update is already downloaded; 'reboot' applies it."
+    fi
+  else
+    echo "Run 'omarchy system reboot' (or 'reboot') when you're ready to apply it."
+  fi
+else
+  echo -e "\e[0;31m$update_error\e[0m" >&2
+  exit 1
+fi

@@ -1,0 +1,118 @@
+#!/bin/bash
+#
+# Immutable (bootc) sibling of bin/omarchy-update-available (exec'd by its
+# arch-ostree dispatch). Same contract as upstream so the shell update
+# widget works unchanged:
+#   - writes  ~/.local/state/omarchy/updates/{packages,aur,available,checked-at}
+#     (+ error on failure, removed on success)
+#   - exit 0  -> updates available, stdout is the list
+#   - exit 1  -> up to date ("System is up to date" on stdout)
+#   - exit 2  -> check failed (error state written, upstream's contract)
+#
+# On an immutable host "is there an update?" means "is there a deployment
+# staged to reboot into?" — NOT `checkupdates` (the pacman DB describes the
+# booted image; there is no live upgrade to diff against).
+#
+# Detection strategy:
+#   1. `bootc status --format json`: .status.staged != null means a newer
+#      image is staged (bootc's own reconciliation of the deployment set —
+#      this checker can never disagree with bootc about staged state).
+#      Verified in the published image: `bootc status --format json` works
+#      unprivileged (rc=0 as root and as a non-root user) and emits the
+#      documented camelCase BootcHost JSON.
+#   2. Fallback (bootc status unavailable/failing): `ostree admin status`
+#      text — a non-booted deployment newer than the booted one counts as
+#      staged. This is best-effort only (a rollback sibling can also be
+#      newer); the bootc JSON path above is authoritative when present.
+#
+# Seams for tests:
+#   ARCHBOOTC_BOOTC_JSON   path to a `bootc status --format json` fixture
+#                          (when set, bootc/ostree are not consulted)
+
+set -uo pipefail
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/updates"
+
+mkdir -p "$STATE_DIR"
+
+write_up_to_date() {
+  : >"$STATE_DIR/packages"
+  : >"$STATE_DIR/aur"
+  : >"$STATE_DIR/available"
+  date --iso-8601=seconds >"$STATE_DIR/checked-at"
+  rm -f "$STATE_DIR/error"
+  echo "System is up to date"
+  exit 1
+}
+
+write_available() {
+  # A placeholder package line so the bar badge has a list to show.
+  echo "arch-bootc-image" >"$STATE_DIR/packages"
+  : >"$STATE_DIR/aur"
+  cp "$STATE_DIR/packages" "$STATE_DIR/available"
+  date --iso-8601=seconds >"$STATE_DIR/checked-at"
+  rm -f "$STATE_DIR/error"
+  cat "$STATE_DIR/available"
+  exit 0
+}
+
+write_error() {
+  local message="$1"
+  : >"$STATE_DIR/packages"
+  : >"$STATE_DIR/aur"
+  : >"$STATE_DIR/available"
+  date --iso-8601=seconds >"$STATE_DIR/checked-at"
+  printf '%s\n' "$message" >"$STATE_DIR/error"
+  echo "Could not check for Omarchy updates" >&2
+  exit 2
+}
+
+# --- resolve bootc status JSON -------------------------------------------------
+json=""
+json_error=""
+if [[ ${ARCHBOOTC_BOOTC_JSON+x} == x ]]; then
+  if [[ -f $ARCHBOOTC_BOOTC_JSON ]]; then
+    json=$(<"$ARCHBOOTC_BOOTC_JSON")
+  else
+    write_error "arch-ostree update-available: bootc status fixture not found: $ARCHBOOTC_BOOTC_JSON"
+  fi
+else
+  if bootc_json=$(bootc status --format json 2>/dev/null); then
+    json="$bootc_json"
+  else
+    json_error="bootc status --format json failed"
+  fi
+fi
+
+# --- 1. staged deployment via bootc JSON ---------------------------------------
+if [[ -n $json ]]; then
+  if ! command -v jq >/dev/null 2>&1; then
+    write_error "arch-ostree update-available: jq not found (needed to parse bootc status)"
+  fi
+  staged=$(printf '%s' "$json" | jq -r '.status.staged != null' 2>/dev/null) \
+    || staged=""
+  if [[ -z $staged ]]; then
+    write_error "arch-ostree update-available: could not parse bootc status JSON"
+  fi
+  if [[ $staged == "true" ]]; then
+    write_available
+  else
+    write_up_to_date
+  fi
+fi
+
+# --- 2. fallback: ostree admin status --------------------------------------------
+# Only reached when the bootc JSON path failed. Best-effort timestamp
+# compare over `ostree admin status` text output (see header caveat).
+if ostree_status=$(ostree admin status 2>/dev/null); then
+  # ostree timestamps in this output are YYYY-MM-DD HH:MM:SS pairs;
+  # compare date+time lexicographically via sort on the joined fields.
+  newest_stamp=$(printf '%s\n' "$ostree_status" | awk '{print $2" "$3}' | grep -E '^[0-9]{4}-' | sort | tail -1)
+  booted_stamp=$(printf '%s\n' "$ostree_status" | awk '/^\*/ {print $2" "$3; exit}')
+  if [[ -n $newest_stamp && -n $booted_stamp && $newest_stamp > $booted_stamp ]]; then
+    write_available
+  fi
+  write_up_to_date
+fi
+
+write_error "arch-ostree update-available: ${json_error:-no update source available}"

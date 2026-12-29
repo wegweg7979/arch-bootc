@@ -22,6 +22,14 @@ ln -sT var/opt /opt
 ln -sT var/mnt /mnt
 ln -sT var/home /home
 
+# Dual-backend images also boot via the ostree backend (the Anaconda path),
+# whose tooling expects the sysroot's ostree repo at /ostree: without this
+# symlink `ostree admin`/`bootc` die with ENOENT on an ostree deployment
+# (verified: "Opening sysroot repo: opendir(ostree/repo): No such file or
+# directory"). bootc lint accepts the symlink when it resolves exactly
+# here, into the deployment sysroot.
+ln -sT sysroot/ostree /ostree
+
 cat > /usr/lib/tmpfiles.d/bootc-base-dirs.conf <<'EOF'
 d /var/opt 0755 root root -
 d /var/home 0755 root root -

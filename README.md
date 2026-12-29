@@ -400,6 +400,52 @@ installer root, so an external `--source-imgref` install is unaffected by
 the image copy; bcvk self-installs run from the image itself, so pass
 `bcvk to-disk --composefs-backend` there to keep the composefs-native default.
 
+**Immutable adaptations:** upstream Omarchy assumes a mutable Arch
+(`pacman -Syu` updates, runtime package installs, snapper/limine boot
+rebuilds). On this bootc image `/usr` is read-only and the package set is
+fixed at build time, so `build_files/patch-omarchy-migrations-bootc.py`
+(literal anchors, fail-loud, idempotent — same contract as the provision
+patch) adapts the payload at build time, and new siblings under
+`configs/arch-ostree/` (shipped to `/usr/share/omarchy/bin/arch-ostree/`,
+symlinked from `/usr/bin/`) provide the immutable code paths:
+
+- **`/ostree` → `sysroot/ostree` symlink** (base image,
+  `build_files/bootc-rootfs.sh`): the ostree-backend (Anaconda) boot
+  expects the sysroot repo there; without it `ostree admin`/`bootc` die
+  with ENOENT.
+- **`omarchy-distro`** (new, `/usr/bin/omarchy-distro`): emits `arch`
+  normally and `arch-ostree` when booted from a deployment
+  (`/run/ostree-booted`), keeping the `OMARCHY_DISTRO` /
+  `OMARCHY_OSTREE_MARKER` / `OMARCHY_OS_RELEASE_PATH` seams.
+- **Dispatchers** prepended to `omarchy-update`,
+  `omarchy-update-available` and `omarchy-pkg-{add,drop,present,missing}`:
+  on `arch-ostree` they exec the sibling (`update`, `update-available`,
+  `pkg.py`); the mutable bodies are untouched.
+- **`arch-ostree/update`**: `bootc upgrade` stages the new image (sudo —
+  bootc has no polkit path), then `omarchy-migrate` + post-update hook
+  (against the *old* image; the staged deployment's migrations run on
+  the next update/login after reboot), then mise and Flatpak updates,
+  then a reboot prompt. **`arch-ostree/update-available`** reports
+  `.status.staged != null` from `bootc status --format json`
+  (ostree-status fallback), keeping the widget's state-file/exit-code
+  contract.
+- **`arch-ostree/pkg.py`**: presence is `pacman -Q` or an installed
+  Flatpak app. `add` of anything not baked fails with a
+  bake-it-and-rebase message (never a doomed runtime pacman);
+  `drop` uninstalled/absent is fine, dropping a baked package fails
+  loud. Migrations that would wedge on this — direct pacman swaps,
+  kernel swaps, snapper/limine/mkinitcpio rebuilds, the AUR brave swap,
+  tensaku/owe-lockfeed adds, drops of baked packages — are **gated** in
+  place by the patcher (sourced-safe early exit + why comment); a few
+  unconditional adds are instead **baked** (`dua-cli`, `mpv-mpris`,
+  `udiskie`, `lsp-plugins-lv2`, `libfprint`). `omarchy-migrate` no
+  longer waits on the pacman lock.
+- **Skel markers stripped**: the first-install seeding left 457 empty
+  migration markers in `/etc/skel/.local/state/omarchy/migrations`,
+  which would tell a fresh user's `omarchy-migrate` that everything
+  already ran. The final build guard removes them (other skel state,
+  e.g. toggles, is kept) so a fresh home runs its migrations.
+
 **First-boot skel population:** Anaconda creates the human user
 (`useradd -R <sysroot> -m`) before the ostree deployment exists at that
 sysroot, so `useradd` finds no `/etc/skel` and creates an empty home —

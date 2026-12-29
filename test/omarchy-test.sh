@@ -141,9 +141,13 @@ echo "OK: /usr/lib/bootc/bootc-skel-populate.sh exists and is executable"
 log "Checking skel population for an Anaconda-style empty home"
 # The ephemeral VM has no human user (none baked in by design), so the
 # unit is a no-op there. Simulate Anaconda's wart: a user whose home
-# was created before any deployment (hence any /etc/skel) existed.
-ssh_vm 'useradd -M -d /home/testuser testuser && mkdir -p /home/testuser' \
-    || fail "failed to create testuser with empty home"
+# was created before any deployment (hence any /etc/skel) existed —
+# and, since useradd -R ran as root against the empty sysroot, the
+# home DIRECTORY itself is root-owned (the "log in but nothing
+# persists" failure). bootc-skel-populate must chown the home dir
+# itself, not just the files it copies.
+ssh_vm 'useradd -M -d /home/testuser testuser && mkdir -p /home/testuser && chown -R root:root /home/testuser' \
+    || fail "failed to create testuser with empty root-owned home"
 ssh_vm '/usr/lib/bootc/bootc-skel-populate.sh' \
     || fail "bootc-skel-populate.sh failed on empty home"
 ssh_vm 'test -f /home/testuser/.bashrc' \
@@ -151,6 +155,14 @@ ssh_vm 'test -f /home/testuser/.bashrc' \
 owner="$(ssh_vm 'stat -c %U /home/testuser/.bashrc')" \
     || fail "stat /home/testuser/.bashrc failed"
 check "testuser .bashrc owner" "testuser" "$owner"
+home_owner="$(ssh_vm 'stat -c %U /home/testuser')" \
+    || fail "stat /home/testuser failed"
+check "testuser home dir owner" "testuser" "$home_owner"
+# The user can write to their own home (~/.cache is not in skel, so
+# creating it as the user is itself part of the writability proof).
+ssh_vm 'su - testuser -c "mkdir -p ~/.cache && touch ~/.cache/.probe"' \
+    || fail "testuser cannot create ~/.cache/.probe in own home after population"
+echo "OK: testuser can create ~/.cache/.probe"
 ssh_vm 'test -f /var/lib/bootc-skel-populate/testuser.done' \
     || fail "marker /var/lib/bootc-skel-populate/testuser.done missing"
 echo "OK: marker /var/lib/bootc-skel-populate/testuser.done written"
@@ -178,6 +190,83 @@ ssh_vm '/usr/lib/bootc/bootc-skel-populate.sh' \
 ssh_vm 'test -f /home/testuser/.bashrc' \
     || fail "/home/testuser/.bashrc missing after idempotent rerun"
 echo "OK: skel population is idempotent (second run ok)"
+
+log "Checking /ostree symlink and ostree admin"
+# Dual-backend images boot via the ostree backend too (Anaconda path);
+# ostree tooling expects the repo at /ostree -> sysroot/ostree.
+ssh_vm 'test -L /ostree' \
+    || fail "/ostree is not a symlink (ostree-backend tooling would die ENOENT)"
+link_target="$(ssh_vm 'readlink /ostree')" \
+    || fail "readlink /ostree failed"
+check "/ostree symlink target" "sysroot/ostree" "$link_target"
+# `ostree admin status` exits 0 only where an ostree repo exists at the
+# sysroot (ostree-backend deployment). On this composefs-native
+# ephemeral boot there may be none — accept the repo-absent failure
+# there, require success when the repo is present.
+if ssh_vm 'test -d /sysroot/ostree/repo'; then
+    ssh_vm 'ostree admin status >/dev/null' \
+        || fail "ostree admin status failed despite /sysroot/ostree/repo present"
+    echo "OK: ostree admin status exits 0 (ostree repo present)"
+else
+    echo "OK: no /sysroot/ostree/repo on this composefs-native boot; ostree admin status not required to succeed (symlink itself verified)"
+fi
+
+log "Checking skel migration markers are stripped"
+marker_count="$(ssh_vm 'find /etc/skel/.local/state/omarchy/migrations -type f 2>/dev/null | wc -l')" \
+    || fail "counting skel migration markers failed"
+marker_count="$(printf '%s' "$marker_count" | tr -d '[:space:]')"
+check "skel migration marker count" "0" "$marker_count"
+
+log "Checking omarchy-distro dispatch token"
+distro_token="$(ssh_vm 'command -v omarchy-distro >/dev/null && OMARCHY_OSTREE_MARKER=/nonexistent-archfix-marker omarchy-distro')" \
+    || fail "omarchy-distro (mutable path) failed"
+check "omarchy-distro without marker" "arch" "$distro_token"
+if ssh_vm 'test -e /run/ostree-booted'; then
+    preexisting_marker=true
+else
+    preexisting_marker=false
+    ssh_vm 'touch /run/ostree-booted' \
+        || fail "cannot touch /run/ostree-booted for distro test"
+fi
+distro_token="$(ssh_vm 'omarchy-distro')" \
+    || fail "omarchy-distro (ostree path) failed"
+check "omarchy-distro with marker" "arch-ostree" "$distro_token"
+if [ "$preexisting_marker" != "true" ]; then
+    ssh_vm 'rm -f /run/ostree-booted' \
+        || fail "cannot remove test /run/ostree-booted marker"
+fi
+
+log "Checking arch-ostree package helper"
+# dua-cli is baked by the image build (migration 1780739888); a
+# definitely-not-baked name must fail with the bake-and-rebase message.
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-add dua-cli >/dev/null' \
+    || fail "omarchy-pkg-add dua-cli (baked) should exit 0 on arch-ostree"
+echo "OK: omarchy-pkg-add dua-cli exits 0 (baked)"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-add definitely-not-baked-archfix-pkg >/dev/null 2>/tmp/pkg-add.err; rc=$?; test "$rc" = 1 && grep -qi bake /tmp/pkg-add.err' \
+    || fail "omarchy-pkg-add <missing> should exit 1 with a bake message on arch-ostree"
+echo "OK: omarchy-pkg-add <missing> exits 1 with bake message"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-present dua-cli' \
+    || fail "omarchy-pkg-present dua-cli should exit 0"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-present definitely-not-baked-archfix-pkg' \
+    && fail "omarchy-pkg-present <missing> should exit 1" || true
+echo "OK: present agrees (baked=0, missing=1)"
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-missing dua-cli' \
+    && fail "omarchy-pkg-missing dua-cli should exit 1 (nothing missing)" || true
+ssh_vm 'OMARCHY_DISTRO=arch-ostree omarchy-pkg-missing definitely-not-baked-archfix-pkg' \
+    || fail "omarchy-pkg-missing <missing> should exit 0"
+echo "OK: missing agrees (baked=1, missing=0)"
+
+log "Checking gated migration and pending listing as testuser"
+# 1784672586 (direct pacman -S quickshell-git swap) is gated on
+# arch-ostree: running it directly must be a clean no-op, not a pacman
+# attempt against the read-only /usr.
+ssh_vm 'su - testuser -c "OMARCHY_DISTRO=arch-ostree bash /usr/share/omarchy/migrations/1784672586.sh"' \
+    || fail "gated migration 1784672586 did not exit 0 as testuser"
+echo "OK: gated migration 1784672586 exits 0 as testuser"
+ssh_vm 'su - testuser -c "omarchy-migrate --pending" >/tmp/mig-pending.out 2>/tmp/mig-pending.err; rc=$?; { [ "$rc" = 0 ] || [ "$rc" = 1 ]; } && test ! -s /tmp/mig-pending.err' \
+    || fail "omarchy-migrate --pending as testuser should exit 0/1 with no error output"
+echo "OK: omarchy-migrate --pending exits 0/1 with no error text"
+
 ssh_vm 'userdel testuser; rm -rf /home/testuser /var/lib/bootc-skel-populate/testuser.done /var/lib/bootc-skel-populate/testuser.wheel.done' || true
 
 log "Checking first-boot hardware queue is armed"

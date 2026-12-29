@@ -140,6 +140,21 @@ RUN set -euxo pipefail; \
 # shim, efibootmgr or Arch limine, and their file paths are disjoint -
 # grub*/shim's /usr/share/shim vs limine-entry-tool's /usr/bin/limine-*).
 # Expect a long install (~1000 packages, google-chrome/libreoffice-fresh/...).
+# Baked extras beyond the upstream list (immutable-host migrations must not
+# wedge on a missing package — omarchy-pkg-add cannot install at runtime on
+# a bootc image, see configs/arch-ostree/pkg.py):
+#   dua-cli         migration 1780739888 (also drops dust; dust is not baked,
+#                   so the drop is a no-op and the migration runs clean)
+#   mpv-mpris       migration 1778623107 (unconditional)
+#   udiskie         migration 1781793381 (unconditional)
+#   lsp-plugins-lv2 migration 1784960000 + the hw audio-tuning migrations
+#                   that add it behind hardware predicates
+#   libfprint       migration 1785090473 probe-gates on stock libfprint
+#                   (fprintd present + libfprint missing -> adds
+#                   libfprint-git); stock libfprint is not in the upstream
+#                   list, so bake it and the -git branch never fires
+# Deliberately NOT baked: tensaku (1781286586 gated, satty kept — omedora
+# precedent) and owe-lockfeed (1789764927 gated, plugin not built).
 # google-chrome and superwhisper-bin ship /opt/... and own the /opt directory,
 # which conflicts with the base image's /opt symlink into /var ("exists in
 # filesystem") - and files under a symlinked /opt would land in machine-local
@@ -148,7 +163,8 @@ RUN set -euxo pipefail; \
     if [ -L /opt ]; then rm /opt; install -d -m 0755 /opt; fi; \
     mapfile -t pkgs < <(grep -vE '^[[:space:]]*(#|$)' /tmp/omarchy-build/omarchy-packages.txt); \
     printf 'Installing %s packages from the Omarchy list\n' "${#pkgs[@]}"; \
-    pacman -Syu --noconfirm --needed "${pkgs[@]}" grub shim efibootmgr; \
+    pacman -Syu --noconfirm --needed "${pkgs[@]}" grub shim efibootmgr \
+        dua-cli mpv-mpris udiskie lsp-plugins-lv2 libfprint; \
     rm -rf /usr/lib/sysimage/cache/pacman/pkg/*; \
     rm -rf /tmp/omarchy-build; \
     find /run /tmp /var -mindepth 1 -maxdepth 1 ! -name secrets ! -name .containerenv -exec rm -rf {} +
@@ -207,6 +223,65 @@ RUN set -euxo pipefail; \
     bash -n /usr/bin/omarchy-provision-hardware; \
     grep -q 'bootc: skipping local initramfs rebuild' /usr/bin/omarchy-provision-hardware
 
+# Immutable (arch-ostree) adaptations: dispatcher siblings + migration
+# gating, all via build_files/patch-omarchy-migrations-bootc.py (literal
+# anchors, fail-loud, idempotent — the same contract as the provision
+# patch above). Upstream Omarchy assumes a mutable Arch: `omarchy-update`
+# runs `pacman -Syu` against the read-only /usr, `omarchy-pkg-add` installs
+# at runtime, and many migrations run pacman transactions, kernel swaps,
+# snapper or limine/mkinitcpio boot rebuilds that cannot work (or wedge
+# the migration queue) on a bootc image. On an arch-ostree host:
+#   * omarchy-distro (new, /usr/bin) emits arch-ostree;
+#   * omarchy-update / omarchy-update-available dispatch to the
+#     arch-ostree/ siblings (bootc upgrade stages the image; bootc status
+#     reports staged state);
+#   * omarchy-pkg-{add,drop,present,missing} dispatch to arch-ostree/pkg.py
+#     (presence == pacman -Q or flatpak; adds of un-baked packages fail
+#     loud with a bake-and-rebase message instead of a pacman attempt);
+#   * omarchy-migrate stops waiting on the pacman lock;
+#   * migrations whose substance is a pacman transaction, kernel swap,
+#     snapper/limine/boot rebuild, the AUR brave swap, tensaku/owe-lockfeed
+#     adds, or a drop of a baked package are gated with a sourced-safe
+#     early exit and a why comment (the patcher also fails the build if
+#     any unreviewed executed transaction survives in an ungated file).
+# Siblings live under /usr/share/omarchy/bin/arch-ostree/ with a
+# /usr/bin/arch-ostree symlink to the same dir, so both entry points
+# resolve them (the dispatchers exec by dirname of the invoked path;
+# /usr/sbin is a symlink to /usr/bin on this image, probed). The share
+# symlink for omarchy-distro matches upstream's /usr/share/omarchy/bin
+# layout (every other bin there symlinks into /usr/bin).
+COPY --chmod=0755 build_files/patch-omarchy-migrations-bootc.py /tmp/patch-omarchy-migrations-bootc.py
+COPY --chmod=0755 configs/arch-ostree/pkg.py configs/arch-ostree/update \
+    configs/arch-ostree/update-available /usr/share/omarchy/bin/arch-ostree/
+COPY --chmod=0755 configs/arch-ostree/omarchy-distro /usr/bin/omarchy-distro
+RUN set -euxo pipefail; \
+    ln -sfn /usr/share/omarchy/bin/arch-ostree /usr/bin/arch-ostree; \
+    ln -sfn /usr/bin/omarchy-distro /usr/share/omarchy/bin/omarchy-distro; \
+    python3 /tmp/patch-omarchy-migrations-bootc.py; \
+    rm -f /tmp/patch-omarchy-migrations-bootc.py; \
+    python3 -m py_compile /usr/share/omarchy/bin/arch-ostree/pkg.py; \
+    rm -rf /usr/share/omarchy/bin/arch-ostree/__pycache__; \
+    for f in omarchy-update omarchy-update-available omarchy-pkg-add \
+        omarchy-pkg-drop omarchy-pkg-present omarchy-pkg-missing \
+        omarchy-migrate omarchy-distro; do \
+        bash -n "/usr/bin/$f"; \
+    done; \
+    bash -n /usr/share/omarchy/bin/arch-ostree/update; \
+    bash -n /usr/share/omarchy/bin/arch-ostree/update-available; \
+    bash -n /usr/bin/arch-ostree/update; \
+    test -x /usr/share/omarchy/bin/arch-ostree/pkg.py; \
+    test -x /usr/bin/arch-ostree/pkg.py; \
+    omarchy-distro; \
+    for f in /usr/share/omarchy/migrations/*.sh; do bash -n "$f"; done; \
+    grep -q 'arch-ostree) exec' /usr/bin/omarchy-update; \
+    grep -q 'arch-ostree) exec' /usr/bin/omarchy-update-available; \
+    grep -q 'arch-ostree) exec' /usr/bin/omarchy-pkg-add; \
+    grep -q 'arch-ostree) exec' /usr/bin/omarchy-pkg-drop; \
+    grep -q 'arch-ostree) exec' /usr/bin/omarchy-pkg-present; \
+    grep -q 'arch-ostree) exec' /usr/bin/omarchy-pkg-missing; \
+    grep -q 'arch-ostree) return 0' /usr/bin/omarchy-migrate; \
+    grep -rq 'arch-bootc: gated on arch-ostree' /usr/share/omarchy/migrations/
+
 # Wayland session entry for DMs other than greetd (upstream content from
 # default/wayland-sessions/omarchy.desktop; omarchy-settings also ships one
 # under the odd /usr/local/share path, greetd does not use either).
@@ -245,6 +320,13 @@ COPY configs/omarchy/systemd/seatd-composefs.conf /etc/systemd/system/seatd.serv
 #     no Limine ESP and no btrfs subvolumes, so the watcher can only fail.
 #     Disable it; boot entries are bootc's job. (snapper-cleanup.timer
 #     stays enabled: config-only, harmless without subvolumes.)
+# - Skel migration markers stripped: apply-system --first-install ran the
+#   payload setup as a first install, seeding /etc/skel with 457 EMPTY
+#   ~/.local/state/omarchy/migrations markers. Copied into a fresh home
+#   (bootc-skel-populate / useradd), they tell omarchy-migrate every
+#   migration already ran — a fresh user would run nothing. Remove the
+#   marker CONTENTS here (keeping the dir and the rest of skel state,
+#   e.g. toggles/) and assert empty, fail-loud.
 # - Guards: deferred queue armed, request file present, greetd splash
 #   config, skel Lua config, no baked gnupg keys, provision unit armed,
 #   every enabled unit exists.
@@ -292,6 +374,11 @@ RUN set -euxo pipefail; \
     grep -q 'splash/greeter' /etc/greetd/config.toml; \
     grep -q 'omarchy-login' /etc/greetd/config.toml; \
     test -f /etc/skel/.config/hypr/hyprland.lua; \
+    rm -rf /etc/skel/.local/state/omarchy/migrations; \
+    install -d -m 0755 /etc/skel/.local/state/omarchy/migrations; \
+    if [ -n "$(find /etc/skel/.local/state/omarchy/migrations -mindepth 1 -print -quit)" ]; then \
+        echo 'FAIL: /etc/skel migration markers survived stripping' >&2; exit 1; \
+    fi; \
     test -f /usr/share/omarchy/default/hypr/bootstrap.lua; \
     test ! -e /etc/pacman.d/gnupg; \
     test -L /etc/systemd/system/multi-user.target.wants/omarchy-provision-hardware.service; \
