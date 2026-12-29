@@ -99,6 +99,7 @@ GATED_MIGRATIONS = {
     "1794330979.sh": "direct `pacman -Rn` Nautilus removal + -Sw download; file-manager swap is an image decision",
     "1794397144.sh": "direct `pacman -Rn yaru-icon-theme` removal; icon-theme removal is an image decision",
     "1794859637.sh": "direct `pacman -S` T2 reinstall + pacman.conf repo rewrite; /etc config is image-owned here",
+    "1791403252.sh": "repo-priority reorder already matches the image's /etc/pacman.conf and its trailing omarchy-update-system-pkgs runs pacman -Syu (image updates are bootc)",
     "1795792977.sh": "sources install/hardware/razer.sh, which pacman-installs kernel modules at runtime",
     "1795818722.sh": "direct `pacman -S linux-omarchy-v4l2loopback` kernel-module swap; kernels are image-owned",
     "1796165559.sh": "direct `pacman -S linux-omarchy-nvidia-580xx` + boot rebuild; kernels are image-owned",
@@ -295,6 +296,10 @@ DISPATCHERS = {
         + dispatcher(sibling("pkg-tui-refuse"))
         + "\nfzf_args=(\n",
     ),
+    "omarchy-update-system-pkgs": (
+        "# omarchy:requires-sudo=true\n\nset -e\n",
+        "# omarchy:requires-sudo=true\n\n" + dispatcher(sibling("update")) + "\nset -e\n",
+    ),
 }
 
 MIGRATE_OLD = """wait_for_pacman_transaction() {
@@ -328,6 +333,7 @@ def patch_file(path: str, old: str, new: str, what: str) -> None:
 SCAN_PATTERNS = [
     re.compile(r"\bpacman\s+-[A-Za-z]*[SRUD][A-Za-z]*\b"),
     re.compile(r"\bomarchy-update-pacman\b"),
+    re.compile(r"\bomarchy-update-system-pkgs\b"),
     re.compile(r"\b(?:limine-mkinitcpio|limine-update|omarchy-boot-rebuild|omarchy-update-boot-splash)\b"),
     re.compile(r"\bmkinitcpio\s+-P\b"),
     re.compile(r"\blimine-entry-tool\s+--"),
